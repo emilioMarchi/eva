@@ -1,80 +1,68 @@
-🧠 Blueprint: Arquitectura de Agente Cognitivo Multitarea (Proyecto Eva)
-1. Visión General
-Desarrollar un agente autónomo cíclico con arquitectura de "presencia activa". El sistema debe ser capaz de procesar tareas complejas, razonar sobre una base de conocimientos interconectada y comunicarse con el usuario de forma asíncrona y concurrente, permitiendo interrupciones y gestión de colas de tareas en tiempo real.
+# 🧠 Cerebro de Eva: Documentación de Arquitectura Cognitiva
 
-2. Arquitectura del Sistema (Capas Asíncronas)
-El motor debe operar bajo tres capas concurrentes utilizando Python Asyncio:
+Este documento describe la arquitectura interna, los flujos de datos y la lógica de razonamiento del Agente Cognitivo Eva.
 
-A. Capa de Percepción (Input Buffer / Reception)
-Tecnología: asyncio.Queue o Redis (escalable).
+## 🌟 1. Identidad y Propósito
+Eva es un agente autónomo diseñado bajo el paradigma de **Presencia Activa**. No es un simple chatbot, sino un sistema cíclico de razonamiento capaz de gestionar su propio conocimiento, interactuar con el sistema de archivos local y mantener una autoconciencia operativa.
 
-Función: Recibir inputs de texto o voz sin bloquear el sistema.
+---
 
-Preemption: Capacidad de detectar nuevos inputs mientras el agente está procesando para priorizar o sumar a la cola (task_queue). Debe permitir la interrupción inmediata de la generación de respuesta si se detecta un comando de "stop".
+## 🧠 2. Arquitectura de Memoria y Conciencia
 
-B. Capa de Ejecución (The Director)
-Modelo: Gemini 2.5 Pro (Razonamiento profundo).
+Eva utiliza una arquitectura híbrida que combina persistencia a largo plazo con una memoria de trabajo dinámica.
 
-Orquestador: LangGraph (Grafo de estados cíclico).
+### 2.1 La Trinidad de Memoria (Persistencia)
+1. **Memoria Relacional (Neo4j):** 
+   - **Función:** Almacena la ontología del usuario, preferencias y relaciones complejas.
+   - **Uso:** Personalización profunda y razonamiento basado en grafos.
+2. **Memoria Semántica (Pinecone):** 
+   - **Función:** Almacena vectores de conocimiento extraídos de documentos.
+   - **RAG de Alta Fidelidad:** Implementa búsqueda multi-documento y expansión de fragmentos, asegurando que la información no sea filtrada agresivamente y se mantenga la densidad de datos.
+3. **Memoria Documental (Firestore):** 
+   - **Función:** Almacena el contenido bruto de los archivos, el historial de chat y la trazabilidad del estado de ingesta.
 
-Lógica: 1.  Planificador: Desglose de tareas.
-2.  Tool Use: Ejecución de funciones especializadas.
-3.  Reflexión: Validación de resultados contra requisitos de configuración antes de dar por finalizada una tarea.
+### 2.2 El Núcleo de Conciencia (`CognitiveContext`)
+Es la "memoria de trabajo" de Eva, un espacio de estado interno que le permite tener autoconciencia operativa:
+- **Pulso de Conciencia:** Sincronización en tiempo real de fecha, hora y estado al inicio de cada turno.
+- **Metacognición:** Capacidad de anotar reflexiones internas sobre su propio razonamiento.
+- **Telemetría:** Rastreo de errores, niveles de confianza y metas activas.
+- **Autogestión:** Herramientas (`context_tools`) que permiten al agente actualizar su propio estado mental.
 
-C. Capa de Interacción (The Narrator)
-Modelo: Gemini 2.5 Flash (Baja latencia).
+---
 
-Función: "Pensar en voz alta". Narrar el progreso del Director al usuario vía streaming de texto/voz.
+## ⚙️ 3. Flujo de Razonamiento (LangGraph)
 
-Handshake: Sincronización vía eventos con la Capa B para evitar alucinaciones sobre el progreso real de las herramientas.
+El ciclo de pensamiento de Eva sigue un grafo cíclico de estados:
 
-3. Modelo de Memoria: La Trinidad de Datos
-El agente debe implementar una estrategia de GraphRAG para aprendizaje dinámico:
+1. **Context Retrieval (Pulso de Conciencia):**
+   - Actualiza la hora y fecha actual.
+   - Recupera contexto relacional (Neo4j).
+   - **RAG Proactivo:** Realiza una búsqueda semántica automática basada en la consulta para inyectar conocimiento antes de que el agente decida buscar.
+2. **Planner (Planificador):**
+   - Analiza la entrada y el contexto cognitivo.
+   - Crea un plan paso a paso.
+   - Actualiza la meta actual en el `CognitiveContext`.
+3. **Executor (Ejecutor):**
+   - Ejecuta los pasos del plan utilizando herramientas.
+   - Si la respuesta es sustancial, puede marcar la tarea como completada anticipadamente para evitar redundancias.
+4. **Reflection (Reflexión):**
+   - Valida si el resultado es satisfactorio o si se requiere volver al ejecutor para sintetizar la respuesta final.
+5. **Memory Extraction:**
+   - Extrae nuevas entidades y relaciones de la conversación para alimentar el grafo de Neo4j.
 
-Memoria Relacional (Neo4j): Almacenamiento de la ontología del usuario y conexiones lógicas (Sujeto-Predicado-Objeto). Es el núcleo del aprendizaje y la base de la visualización 3D.
+---
 
-Memoria Semántica (Pinecone): Búsqueda por similitud vectorial de fragmentos técnicos o metadatos.
+## 📂 4. Gestión de Activos Cognitivos (DAM)
 
-Memoria Documental (Firebase Firestore): Fuente de verdad para textos largos, archivos y persistencia del historial de chat y estados del agente.
+Eva puede gestionar archivos locales y transformarlos en conocimiento:
+- **Ingesta Paralela:** Utiliza hilos (`threading`) para procesar documentos en segundo plano sin bloquear la interacción con el usuario.
+- **Análisis Unificado:** Realiza una sola llamada al LLM para generar resúmenes, palabras clave y fragmentos enriquecidos.
+- **Trazabilidad:** Cada documento tiene un estado de ingesta (`processing` $\rightarrow$ `vectorizing` $\rightarrow$ `completed`) visible para el agente.
 
-4. Patrones de Diseño y Estándares de Código
-State Pattern (LangGraph): El AgentState es el único punto de verdad y debe ser validado por Pydantic.
+---
 
-Strategy Pattern: Abstracción de modelos LLM (vía LiteLLM) para permitir el cambio dinámico entre Gemini Flash, Pro o futuros modelos.
-
-Observer Pattern: Sistema de Pub/Sub para actualizar el frontend (Grafo 3D) mediante WebSockets cada vez que se modifique un nodo en Neo4j.
-
-Singleton: Para manejadores de conexión a bases de datos y clientes de APIs.
-
-5. Especificaciones Técnicas (Stack 2026)
-Lenguaje: Python 3.11+.
-
-LLMs: Gemini 2.5 Flash (Interacción) / Gemini 2.5 Pro (Razonamiento).
-
-Graph DB: Neo4j (AuraDB para cloud).
-
-Vector DB: Pinecone (Serverless).
-
-Backend: FastAPI (para WebSockets y endpoints de control).
-
-Frontend: React + react-force-graph-3d (Visualización del Cortex).
-
-Seguridad: Middleware de anonimización de PII para cumplimiento con la Ley 25.326 (Protección de Datos Personales).
-
-6. Lógica de Aprendizaje (Feedback Loop)
-Al finalizar cada ciclo de tarea exitoso, el sistema debe activar un nodo de Consolidación:
-
-Extraer nuevas entidades o preferencias del usuario detectadas en la sesión.
-
-Actualizar el grafo en Neo4j creando nuevas relaciones.
-
-Inyectar este contexto actualizado en el System Prompt de la siguiente sesión.
-
-7. Instrucciones para el Agente Programador
-Consultar Documentación: Revisar la documentación de LangGraph para arquitecturas multi-agente y la guía de Neo4j Cypher para la extracción dinámica de entidades.
-
-Implementación de Streaming: Priorizar el uso de async generators para el streaming de respuesta bilingüe.
-
-Manejo de Errores: Implementar reintentos lógicos en el nodo de "Reflexión" si la herramienta devuelve datos incompletos.
-
-Nota Final: El objetivo es que el sistema no se comporte como un script, sino como un proceso de fondo persistente y reactivo. La escalabilidad debe permitir añadir nuevos "Roles" (Especialistas) como nodos adicionales en el Grafo de LangGraph.
+## 🛠️ 5. Stack Técnico
+- **Orquestación:** LangGraph + Python Asyncio.
+- **LLMs:** Gemini 2.5 Pro (Razonamiento) y Gemini 2.5 Flash (Interacción) vía LiteLLM.
+- **Bases de Datos:** Neo4j AuraDB, Pinecone Serverless, Firebase Firestore.
+- **Embeddings:** Google Generative AI Embeddings.

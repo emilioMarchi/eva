@@ -49,3 +49,9 @@ class AgentState(TypedDict):
         default=False, 
         description="Whether the current goal has been successfully achieved"
     )
+    
+    # The agent's internal cognitive state (self-awareness, config, real-time telemetry)
+    cognitive_context: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The agent's internal consciousness state, including operational data and metacognition"
+    )

@@ -14,15 +14,22 @@ class KnowledgeMemory:
     def __init__(self, index_name: str = "eva-knowledge"):
         self.index_name = index_name
 
-    async def ingest_document(self, text: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    async def ingest_document(self, text: str, metadata: Optional[Dict[str, Any]] = None, storage_path: Optional[str] = None) -> str:
         """
         Performs two-stage ingestion:
         1. Creates a high-level Document entry (Summary + Keywords) for coarse retrieval.
         2. Creates granular Chunks for fine-grained retrieval.
+        If storage_path is provided, it aligns the doc_id with the storage registry.
         """
         # 1. Preparación y Limpieza
         text = text_processor.clean_text(text)
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        
+        # ALIGNMENT: Use sanitized storage path as doc_id if provided to link binary and semantic data
+        if storage_path:
+            doc_id = storage_path.replace("/", "_").replace(".", "_")
+        else:
+            doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+            
         meta = metadata or {}
         meta["doc_id"] = doc_id
 
@@ -37,6 +44,16 @@ class KnowledgeMemory:
 
         # --- UNIFIED SEMANTIC ANALYSIS (Single LLM Call) ---
         print("🧠 Performing unified semantic analysis (Doc + Chunks)...")
+        
+        # Track progress in Firestore
+        try:
+            firestore_client = await db_manager.get_firestore_db()
+            firestore_client.collection("documents").document(doc_id).update({
+                "ingestion_status": "analyzing",
+                "progress_detail": "Performing unified semantic analysis with LLM..."
+            })
+        except: pass
+
         analysis_result = await text_processor.analyze_document_full(text)
         
         doc_essence = analysis_result.get("document_essence", {"summary": text[:200], "keywords": [], "entities": []})
@@ -46,7 +63,7 @@ class KnowledgeMemory:
         essence_text = f"Doc: {meta.get('title', 'Doc')} | Keywords: {', '.join(doc_essence['keywords'])} | Summary: {doc_essence['summary']}"
         doc_vector = await embedding_manager.generate_embedding(essence_text)
 
-        # Guardar Documento en Firestore
+        # Guardar Documento en Firestore using merge=True to preserve storage metadata
         firestore_client.collection("documents").document(doc_id).set({
             "title": meta.get("title", "Untitled"),
             "summary": doc_essence["summary"],
@@ -54,7 +71,7 @@ class KnowledgeMemory:
             "entities": doc_essence["entities"],
             "metadata": meta,
             "created_at": firestore.SERVER_TIMESTAMP
-        })
+        }, merge=True)
 
         # Guardar Vector de Documento en Pinecone
         knowledge_index.upsert(vectors=[{
@@ -70,6 +87,16 @@ class KnowledgeMemory:
 
         # --- ETAPA 2: NIVEL FRAGMENTOS (FINE-GRAINED) ---
         print(f"✂️ Processing {len(enriched_chunks_meta)} enriched chunks...")
+        
+        try:
+            firestore_client = await db_manager.get_firestore_db()
+            firestore_client.collection("documents").document(doc_id).update({
+                "ingestion_status": "vectorizing",
+                "progress_detail": f"Vectorizing {len(enriched_chunks_meta)} chunks...",
+                "chunks_processed": 0
+            })
+        except: pass
+
         chunks_text = text_processor.chunk_text(text)
         
         for i, chunk_text in enumerate(chunks_text):
@@ -110,6 +137,13 @@ class KnowledgeMemory:
                     **meta
                 }
             }])
+            
+            # Update progress counter in Firestore
+            try:
+                firestore_client.collection("documents").document(doc_id).update({
+                    "chunks_processed": i + 1
+                })
+            except: pass
 
         print(f"✅ Successfully ingested document '{doc_id}' with {len(chunks_text)} chunks.")
         return [doc_id]
@@ -162,39 +196,47 @@ class KnowledgeMemory:
         else:
             print(f"🎯 [RAG LOG] Stage 1 found {len(relevant_doc_ids)} relevant documents.")
 
-        # --- ETAPA 2: Búsqueda de Fragmentos (Fine-grained) ---
-        print("🔎 [RAG LOG] Stage 2: Searching for relevant chunks...")
+        # --- ETAPA 2: Búsqueda de Fragmentos (Fine-grained & Multi-Document) ---
+        print("🔎 [RAG LOG] Stage 2: Searching for relevant chunks across documents...")
         
-        search_filter = {}
-        if relevant_doc_ids:
-            search_filter = {"level": "chunk", "doc_id": {"$in": relevant_doc_ids}}
-        else:
-            search_filter = {"level": "chunk"}
-
-        chunk_results = index.query(
-            vector=query_vector,
-            top_k=top_k * 3, # Fetch more to allow better relative filtering
-            filter=search_filter,
-            include_metadata=True
-        )
-
-        # Filtering chunks based on relative scoring
         final_chunks_ids = []
-        if chunk_results.matches:
-            top_chunk_score = chunk_results.matches[0]['score']
-            # We use a relative threshold: anything within 15% of the top score is kept.
-            # This prevents a rigid threshold from blocking relevant results in "low-score" documents.
-            relative_threshold = top_chunk_score * 0.85
-            print(f"   📈 Top chunk score: {top_chunk_score:.4f} | Relative Threshold: {relative_threshold:.4f}")
-            
-            for match in chunk_results.matches:
-                score = match['score']
-                chunk_id = match['id']
-                if score >= relative_threshold:
-                    print(f"   🧩 Chunk: {chunk_id} | Score: {score:.4f} ✅")
-                    final_chunks_ids.append(chunk_id)
-                else:
-                    print(f"   🧩 Chunk: {chunk_id} | Score: {score:.4f} ❌ (Too low)")
+        
+        # If we have relevant documents, we fetch the best chunks from EACH of them
+        # to ensure a balanced representation of knowledge.
+        if relevant_doc_ids:
+            for doc_id in relevant_doc_ids:
+                # Fetch top chunks specifically for this document
+                doc_chunks = index.query(
+                    vector=query_vector,
+                    top_k=top_k, 
+                    filter={"level": "chunk", "doc_id": doc_id},
+                    include_metadata=True
+                )
+                
+                if doc_chunks.matches:
+                    # Use a more generous relative threshold per document (20% of top score)
+                    top_score = doc_chunks.matches[0]['score']
+                    relative_threshold = top_score * 0.80
+                    
+                    for match in doc_chunks.matches:
+                        if match['score'] >= relative_threshold:
+                            final_chunks_ids.append(match['id'])
+                            print(f"   🧩 Doc {doc_id} -> Chunk {match['id']} | Score: {match['score']:.4f} ✅")
+        else:
+            # Fallback: Global chunk search if no documents matched the first stage
+            global_chunks = index.query(
+                vector=query_vector,
+                top_k=top_k * 2,
+                filter={"level": "chunk"},
+                include_metadata=True
+            )
+            if global_chunks.matches:
+                top_score = global_chunks.matches[0]['score']
+                relative_threshold = top_score * 0.80
+                for match in global_chunks.matches:
+                    if match['score'] >= relative_threshold:
+                        final_chunks_ids.append(match['id'])
+                        print(f"   🧩 Global Chunk {match['id']} | Score: {match['score']:.4f} ✅")
 
         # 3. Fetch original text from Firestore
         relevant_chunks = []

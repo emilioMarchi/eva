@@ -43,7 +43,7 @@ class LLMManager:
         system_prompt: Optional[str] = None,
         temperature: float = 0.2,
         **kwargs
-    ) -> str:
+    ) -> Any:
         """
         Generic async method to call the LLM.
         model_type: 'reasoning' (Pro) or 'interaction' (Flash)
@@ -68,7 +68,17 @@ class LLMManager:
                 temperature=temperature,
                 **kwargs
             )
-            return response.choices[0].message.content
+            
+            if not response or not response.choices:
+                return "Error: The LLM returned an empty response."
+
+            # Handle Tool Calls: If the model returns tool calls, return the whole message object
+            # instead of just the content string to avoid IndexError and preserve tool data.
+            message = response.choices[0].message
+            if hasattr(message, "tool_calls") and message.tool_calls:
+                return message
+                
+            return message.content if message.content else ""
         except Exception as e:
             # Fallback logic: Handle Rate Limits (429) and Service Unavailable (503)
             error_msg = str(e)
@@ -82,7 +92,13 @@ class LLMManager:
                         temperature=temperature,
                         **kwargs
                     )
-                    return response.choices[0].message.content
+                    if not response or not response.choices:
+                        return "Error: The fallback LLM returned an empty response."
+                        
+                    message = response.choices[0].message
+                    if hasattr(message, "tool_calls") and message.tool_calls:
+                        return message
+                    return message.content if message.content else ""
                 except Exception as fallback_e:
                     print(f"❌ Critical Failure: Fallback model also failed: {str(fallback_e)}")
                     raise fallback_e

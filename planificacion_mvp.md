@@ -4,7 +4,7 @@ Este documento detalla la hoja de ruta para la construcción del Producto Mínim
 
 ## 🎯 Objetivo del MVP
 Implementar un ciclo cerrado y funcional de: 
-`Input` $\rightarrow$ `Razonamiento (LangGraph)` $\rightarrow$ `Memoria (Neo4j/Pinecone)` $\rightarrow$ `Respuesta Streaming`.
+`Input` $\rightarrow$ `Razonamiento (LangGraph)` $\rightarrow$ `Memoria (Neo4j/Pinecone/Firestore)` $\rightarrow$ `Respuesta Streaming`.
 
 ---
 
@@ -60,11 +60,19 @@ Implementar un ciclo cerrado y funcional de:
 *   [x] Reducción de verborragia y redundancia en respuestas técnicas.
 *   [ ] Implementar consolidación de respuestas finales (evitar fragmentación en consola).
 
-### Fase 4: Memoria Híbrida y Acción (Trinidad Completa)
-*   [ ] Integración de Pinecone: Implementación de **Búsqueda Semántica Jerárquica**.
-*   [ ] Integración de Firestore: Persistencia de historial de chat y estados del agente.
-*   [ ] Lógica de Sincronización: Orquestador de memoria (Neo4j $\leftrightarrow$ Pinecone $\leftrightarrow$ Firestore).
-*   [ ] **Tool Calling Real:** Implementación de herramientas externas (APIs de clima, búsqueda web, etc.) para evitar alucinaciones.
+### Fase 4: Memoria Híbrida y Gestión de Activos (Trinidad Completa)
+*   [x] Integración de Pinecone: Implementación de **Búsqueda Semántica Jerárquica (Two-Stage Retrieval)**.
+*   [x] Integración de Firestore: Persistencia de historial de chat y estados del agente.
+*   [x] Lógica de Sincronización: Orquestador de memoria (Neo4j $\leftrightarrow$ Pinecone $\leftrightarrow$ Firestore).
+*   [x] **Gestión de Activos Cognitivos (DAM):** Implementación de módulo de manipulación de archivos con ingesta asíncrona paralela (Threading) y trazabilidad de estado en tiempo real.
+*   [x] **Sistemas de Conciencia Operativa:** Implementación del `CognitiveContext` para autogestión de metas, telemetría interna y memoria de trabajo.
+*   [x] **RAG de Alta Fidelidad y Proactivo:** Evolución hacia búsqueda multi-documento, expansión de fragmentos y pre-inyección de contexto en el flujo del grafo.
+*   [x] **Tool Calling Avanzado:** Implementación de herramientas de gestión de archivos y autogestión de la propia conciencia del agente.
+
+### 🚀 Hitos de Evolución Cognitiva (Logros Extra-MVP)
+*   **Pulso de Conciencia:** Sincronización temporal y situacional automática al inicio de cada turno.
+*   **Anclaje de Realidad Local:** Eliminación del "sesgo de nube" mediante prompts de entorno, permitiendo acceso directo al sistema de archivos del servidor.
+*   **Síntesis Anticipada:** Optimización del flujo de ejecución para evitar redundancias en las respuestas finales.
 
 ### Fase 5: El Narrador y Flujo Asíncrono
 *   [ ] Implementación de `asyncio.Queue` para la Capa de Percepción.
