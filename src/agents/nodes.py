@@ -120,6 +120,10 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "You have DIRECT ACCESS to the local filesystem of the server via your tools. "
         "If the plan requires uploading a file that the user says is in the 'project root' or a local folder, "
         "use the 'upload_document' tool immediately. DO NOT ask the user for the content of the file.\n\n"
+        "TEMPORAL AWARENESS: You already have the current date and time in your Cognitive Context. "
+        "DO NOT attempt to use external tools or write code to get the time. "
+        "IMPORTANT: The time provided in your context is already in Local Time (ART - UTC-3). "
+        "Do NOT convert it to UTC or any other timezone; report it exactly as it is.\n\n"
         f"USER RELATIONAL CONTEXT:\n{relational_context}\n\n"
         f"SEMANTIC KNOWLEDGE BASE:\n{semantic_context}\n\n"
         "YOUR TOOLS (Use them naturally):\n"
@@ -160,7 +164,8 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
             "2. Your ONLY task is to synthesize the tool result into a natural, helpful, and complete response for the user in Spanish.\n"
             "3. Do not mention internal steps or the process. Just give the answer.\n\n"
             f"DATA TO SYNTHESIZE: {messages[-1].get('content')}\n"
-            f"ORIGINAL GOAL: {current_step_desc}"
+            f"ORIGINAL GOAL: {current_step_desc}\n\n"
+            "IMPORTANT: You MUST provide a text response. Do not return an empty message or another tool call."
         )
 
     messages.append({
@@ -169,7 +174,6 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     })
     
     # Use the interaction model (Gemini Flash) for execution speed
-    # We pass the JSON specifications of the tools, NOT the tool objects themselves
     result = await llm_manager.call_llm(
         messages=messages, 
         model_type="interaction", 
@@ -177,40 +181,61 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         tools=file_tools.get_tools() + knowledge_tools.get_tools() + context_tools.get_tools()
     )
     
-    # DEBUG: Log the raw result to see if it's a tool call or empty content
-    if result is None or (isinstance(result, str) and not result.strip()):
-        print(f"⚠️ [Executor] LLM returned empty result for step: {current_step_desc}")
-    elif hasattr(result, "tool_calls") and result.tool_calls:
-        print(f"🛠️ [Executor] LLM requested tool calls: {[tc.function.name for tc in result.tool_calls]}")
+    # --- CRITICAL FIX: GUARANTEE STATE ADVANCE ---
+    # If the LLM returns nothing or an empty string, but we are in a synthesis turn 
+    # (last message was a tool), we MUST provide a fallback response to break the loop.
+    is_synthesis_turn = messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
     
+    if result is None or (isinstance(result, str) and not result.strip()):
+        if is_synthesis_turn:
+            print(f"🚨 [Executor] LLM returned empty result during synthesis! Generating fallback.")
+            result = f"He procesado la información de la herramienta para el paso: {current_step_desc}, pero no pude generar una respuesta detallada. Por favor, verifica los datos."
+        else:
+            print(f"⚠️ [Executor] LLM returned empty result for step: {current_step_desc}")
+
     # TRANSLATION LAYER: Convert LiteLLM Message to LangChain AIMessage
-    # This prevents the NotImplementedError: Unsupported message type
     if not isinstance(result, str):
-        # Extract content and tool_calls from the LiteLLM message object
         content = getattr(result, "content", "")
         tool_calls = getattr(result, "tool_calls", None)
         
-        # Create a proper LangChain AIMessage
+        # If it's a synthesis turn and content is empty, force a fallback
+        if is_synthesis_turn and not content:
+            content = f"He procesado la información para el paso: {current_step_desc}."
+            
         final_message = AIMessage(content=content or "")
         if tool_calls:
             final_message.tool_calls = tool_calls
         result_to_return = final_message
     else:
-        result_to_return = AIMessage(content=result)
+        result_to_return = AIMessage(content=result or "Procesando información...")
 
     # Logic to determine if we should advance to the next step
     # If the last message was a tool result and we just synthesized a response, 
     # we check if the response is already a complete answer to the user.
     
-    # If the LLM provided a substantial answer and didn't request more tools, 
-    # we can potentially mark the whole task as complete to avoid redundant synthesis steps.
+    # Logic to determine if we should advance or complete
     is_complete = False
+    
+    # If the LLM didn't request new tools, it has provided a response.
     if not hasattr(result_to_return, "tool_calls") or not result_to_return.tool_calls:
-        # If the response is long enough to be a final answer, we mark as complete
-        if len(result_to_return.content) > 100: 
+        # If this was the last step of the plan, it's definitely complete.
+        if step_idx >= len(plan) - 1:
+            is_complete = True
+        # If it's an intermediate step but the LLM provided a final-sounding answer, 
+        # we can also mark as complete to avoid redundant synthesis steps.
+        elif len(result_to_return.content) > 150: 
             is_complete = True
     
-    next_step = step_idx + 1 if not is_complete else step_idx
+    # CRITICAL FIX: To break the loop, if is_complete is True, we MUST move 
+    # current_step to len(plan) so reflection_node acknowledges the end.
+    if is_complete:
+        next_step = len(plan)
+    elif hasattr(result_to_return, "tool_calls") and result_to_return.tool_calls:
+        # Stay on the same step to synthesize the tool result
+        next_step = step_idx
+    else:
+        # Normal advance to the next step
+        next_step = step_idx + 1
 
     return {
         "messages": [result_to_return],
@@ -226,27 +251,31 @@ async def reflection_node(state: AgentState) -> Dict[str, Any]:
     """
     print("🧐 [Reflection] Validating result...")
     
+    # 1. PRIORITY: Respect the executor's decision.
+    # If the executor already marked the task as complete, we MUST terminate.
+    if state.get("is_complete") is True:
+        print("✅ [Reflection] Executor marked task as complete. Terminating.")
+        return {"is_complete": True}
+
     messages = state.get("messages", [])
     if not messages:
         return {"is_complete": False}
 
     last_message = messages[-1]
     
-    # CRITICAL FIX: If the last message is a ToolMessage, the agent MUST 
-    # go back to the executor to synthesize a human response from the tool result.
+    # 2. Handle Tool results: Must return to executor for synthesis.
     if isinstance(last_message, ToolMessage):
         print("🛠️ [Reflection] Tool result detected. Returning to Executor to synthesize response.")
         return {"is_complete": False}
 
-    # If we've finished all steps in the plan, we are done
+    # 3. Fallback: Check if all plan steps are exhausted.
     plan = state.get("plan")
     step_idx = state.get("current_step", 0)
-    
     if plan and step_idx >= len(plan):
-        print("✅ [Reflection] All steps completed successfully.")
+        print("✅ [Reflection] All plan steps exhausted. Terminating.")
         return {"is_complete": True}
     
-    # Otherwise, continue with the next step of the plan
+    # Otherwise, continue the cycle.
     return {"is_complete": False}
 
 async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
@@ -260,8 +289,14 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     
     # 1. Update Cognitive Context with real-time data (The Pulse)
     import datetime
-    now = datetime.datetime.now()
-    cognitive_context.update("system", "current_time", now.strftime("%H:%M:%S"))
+    import pytz
+    
+    # Force timezone to America/Argentina/Buenos_Aires to avoid UTC offset issues
+    tz = pytz.timezone('America/Argentina/Buenos_Aires')
+    now = datetime.datetime.now(tz)
+    
+    # Explicitly label the time as Local Time (ART) to prevent the LLM from assuming UTC
+    cognitive_context.update("system", "current_time", f"{now.strftime('%H:%M:%S')} (Hora Local ART - UTC-3)")
     cognitive_context.update("system", "current_date", now.strftime("%Y-%m-%d"))
     
     # 2. Relational retrieval (Neo4j)
