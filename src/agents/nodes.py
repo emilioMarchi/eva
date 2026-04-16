@@ -8,6 +8,20 @@ from src.memory.graph_memory import graph_memory
 from src.memory.knowledge_memory import knowledge_memory
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+# --- GLOBAL TOOL REGISTRY ---
+# Maps tool names to their executable functions.
+# Defined at module level to avoid recreation on every node call.
+TOOL_REGISTRY = {
+    "upload_document": file_tools.upload_document,
+    "list_files_in_folder": file_tools.list_files_in_folder,
+    "delete_document": file_tools.delete_document,
+    "download_document": file_tools.download_document,
+    "search_knowledge": knowledge_tools.search_knowledge,
+    "update_cognitive_context": context_tools.update_cognitive_context,
+    "add_cognitive_note": context_tools.add_cognitive_note,
+    "query_cognitive_context": context_tools.query_cognitive_context,
+}
+
 async def planner_node(state: AgentState) -> Dict[str, Any]:
     """
     Analyzes the user input and breaks it down into a step-by-step plan.
@@ -131,6 +145,10 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "- list_files_in_folder: For seeing WHICH FILES exist in storage.\n"
         "- upload_document, delete_document, download_document: For storage management.\n\n"
         "IMPORTANT: Use ONLY these tools. Do NOT invent functions like 'list_tools'.\n\n"
+        "TOOL EXECUTION MANDATE: If the current step description implies the use of a tool (e.g., 'List files', 'Search knowledge', 'Update context'), "
+        "you MUST emit the corresponding tool call. Do NOT simply describe that you are going to use the tool; EXECUTE it.\n\n"
+        "TASK COMPLETION: When you have provided the final, complete answer to the user and no further tools or steps are needed, "
+        "you MUST start your response with the token '[FINAL_ANSWER]'. This is the only way to signal the system to terminate the process.\n\n"
         f"TREATMENT: Address the user as '{role_greeting}' if appropriate. "
         "Be concise and direct. Deliver the result naturally without mentioning 'steps' or 'execution phases'.\n\n"
         "LANGUAGE REQUIREMENT: You MUST respond in the user's preferred language (Spanish) or the language they are using."
@@ -158,7 +176,10 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         f"--- REALITY ANCHOR (SENSORS) ---\n"
         f"CURRENT_DATE: {ctx.get('system', 'current_date')}\n"
         f"CURRENT_TIME: {ctx.get('system', 'current_time')}\n"
-        f"------------------------------"
+        f"------------------------------\n"
+        "CRITICAL MANDATE: Use the CURRENT_DATE and CURRENT_TIME above EXACTLY as written. "
+        "Do NOT estimate, do NOT guess, and do NOT use internal training data. "
+        "If you provide a different time, you are violating your reality anchor protocol."
     )
     execution_instruction = f"{reality_anchor}\n\nCURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
     
@@ -198,7 +219,13 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
             print(f"🚨 [Executor] LLM returned empty result during synthesis! Generating fallback.")
             result = f"He procesado la información de la herramienta para el paso: {current_step_desc}, pero no pude generar una respuesta detallada. Por favor, verifica los datos."
         else:
-            print(f"⚠️ [Executor] LLM returned empty result for step: {current_step_desc}")
+            # Check if the step implied a tool call that was missed
+            tool_keywords = ["listar", "buscar", "ejecutar", "tool", "herramienta", "list", "search", "execute"]
+            if any(kw in current_step_desc.lower() for kw in tool_keywords):
+                print(f"🚨 [Executor] Tool-call step detected but LLM returned empty result for: {current_step_desc}")
+                result = f"Error: The agent failed to execute the required tool for the step: {current_step_desc}. Please try again."
+            else:
+                print(f"⚠️ [Executor] LLM returned empty result for step: {current_step_desc}")
 
     # TRANSLATION LAYER: Convert LiteLLM Message to LangChain AIMessage
     if not isinstance(result, str):
@@ -225,21 +252,18 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         # We will handle the state update in the tool_execution_node for better flow.
         pass
 
-    # Logic to determine if we should advance to the next step
-    # If the last message was a tool result and we just synthesized a response, 
-    # we check if the response is already a complete answer to the user.
-    
     # Logic to determine if we should advance or complete
     is_complete = False
     
-    # If the LLM didn't request new tools, it has provided a response.
-    if not hasattr(result_to_return, "tool_calls") or not result_to_return.tool_calls:
-        # If this was the last step of the plan, it's definitely complete.
+    # Check for the [FINAL_ANSWER] token to determine completion
+    content = result_to_return.content or ""
+    if "[FINAL_ANSWER]" in content:
+        is_complete = True
+        # Clean the token from the final output so the user doesn't see it
+        result_to_return.content = content.replace("[FINAL_ANSWER]", "").strip()
+    elif not hasattr(result_to_return, "tool_calls") or not result_to_return.tool_calls:
+        # Fallback: If it's the last step of the plan, it's complete
         if step_idx >= len(plan) - 1:
-            is_complete = True
-        # If it's an intermediate step but the LLM provided a final-sounding answer, 
-        # we can also mark as complete to avoid redundant synthesis steps.
-        elif len(result_to_return.content) > 150: 
             is_complete = True
     
     # CRITICAL FIX: To break the loop, if is_complete is True, we MUST move 
@@ -346,9 +370,10 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
 
 async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     """
-    Executes the tools requested by the LLM.
+    Executes the tools requested by the LLM using a dynamic tool registry.
     """
     print("🛠️ [Tools] Executing requested tools...")
+    
     messages = state.get("messages", [])
     if not messages:
         return {}
@@ -359,18 +384,14 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
 
     tool_responses = []
     for tool_call in last_message.tool_calls:
-        # Handle both dictionary and object formats for tool calls (LiteLLM compatibility)
         if isinstance(tool_call, dict):
             tool_name = tool_call.get("name")
             args = tool_call.get("args")
             tool_call_id = tool_call.get("id")
         else:
-            # Access attributes from ChatCompletionMessageToolCall object
             tool_name = getattr(tool_call.function, "name", None)
             args = getattr(tool_call.function, "arguments", {})
             tool_call_id = getattr(tool_call, "id", None)
-            
-            # If args is a string (JSON), parse it
             if isinstance(args, str):
                 import json
                 try:
@@ -382,35 +403,24 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
         print(f"📦 [ARGS] {args}")
         
         try:
-            if tool_name == "upload_document":
-                result = await file_tools.upload_document(**args)
-            elif tool_name == "list_files_in_folder":
-                result = await file_tools.list_files_in_folder(**args)
-            elif tool_name == "delete_document":
-                result = await file_tools.delete_document(**args)
-            elif tool_name == "download_document":
-                result = await file_tools.download_document(**args)
-            elif tool_name == "search_knowledge":
-                result = await knowledge_tools.search_knowledge(**args)
-            elif tool_name == "update_cognitive_context":
-                result = await context_tools.update_cognitive_context(**args)
-                if result.get("success"):
+            # 1. Execute tool from registry
+            tool_func = TOOL_REGISTRY.get(tool_name)
+            if not tool_func:
+                result = {"success": False, "error": f"Tool {tool_name} not found in registry."}
+            else:
+                result = await tool_func(**args)
+                
+                # 2. Handle State-Dependent Side Effects (Cognitive Context)
+                # Since tools are pure, the node applies the changes to the AgentState
+                if tool_name == "update_cognitive_context" and result.get("success"):
                     state["cognitive_context"].update(result["category"], result["key"], result["value"])
-            elif tool_name == "add_cognitive_note":
-                result = await context_tools.add_cognitive_note(**args)
-                if result.get("success"):
+                elif tool_name == "add_cognitive_note" and result.get("success"):
                     state["cognitive_context"].add_note(result["note"])
-            elif tool_name == "query_cognitive_context":
-                result = await context_tools.query_cognitive_context(**args)
-                if result.get("success") and result.get("action") == "query":
-                    # For queries, we replace the action dict with the actual data from state
+                elif tool_name == "query_cognitive_context" and result.get("success") and result.get("action") == "query":
                     ctx = state["cognitive_context"]
                     result["data"] = ctx.get(result["category"], result.get("key"))
-            else:
-                result = {"success": False, "error": f"Tool {tool_name} not found."}
             
             print(f"✅ [RESULT] {tool_name} returned: {result}")
-            # Create a proper ToolMessage with the call ID
             tool_responses.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
         except Exception as e:
             print(f"❌ [ERROR] {tool_name} failed: {str(e)}")

@@ -29,11 +29,15 @@ class LLMManager:
         # Model definitions based on cerebro.md and AI Studio updates
         # We use the 'gemini/' prefix for LiteLLM to route to Google Gemini
         
-        # PRIMARY MODELS: Using Gemini 3.1 Flash Lite for maximum speed and lowest latency
-        self.REASONING_MODEL = "gemini/gemini-2.5-flash" 
+        # PRIMARY MODELS: Multi-tier architecture for balanced IQ and Latency
+        # 1. The Architect: High reasoning for planning and graph generation
+        self.REASONING_MODEL = "gemini/gemini-2.5-pro" 
+        # 2. The Operator: High speed for tool calling and technical synthesis
         self.INTERACTION_MODEL = "gemini/gemini-2.5-flash"
+        # 3. The Narrator: Open model for fluid identity and low-cost interaction
+        self.NARRATOR_MODEL = "gemma/gemma-4-26b-a4b"
         
-        # FALLBACK MODEL: Gemini 2.5 Flash as the default fallback
+        # FALLBACK MODEL: Universal emergency model
         self.FALLBACK_MODEL = "gemini/gemini-2.5-flash"
         
     async def call_llm(
@@ -46,9 +50,14 @@ class LLMManager:
     ) -> Any:
         """
         Generic async method to call the LLM.
-        model_type: 'reasoning' (Pro) or 'interaction' (Flash)
+        model_type: 'reasoning' (Pro), 'interaction' (Flash), or 'narrator' (Gemma)
         """
-        model = self.REASONING_MODEL if model_type == "reasoning" else self.INTERACTION_MODEL
+        if model_type == "reasoning":
+            model = self.REASONING_MODEL
+        elif model_type == "narrator":
+            model = self.NARRATOR_MODEL
+        else:
+            model = self.INTERACTION_MODEL
         
         # Prepare messages with system prompt if provided
         formatted_messages = []
