@@ -2,6 +2,7 @@ import asyncio
 from langchain_core.messages import HumanMessage
 from src.agents.graph import eva_graph
 from src.agents.state import AgentState
+from src.core.cognitive_context import CognitiveContext
 
 async def run_eva():
     print("--- 🤖 Eva Cognitive Agent: Test Bench ---")
@@ -16,7 +17,8 @@ async def run_eva():
         "context": {},
         "current_step": 0,
         "artifacts": {},
-        "is_complete": False
+        "is_complete": False,
+        "cognitive_context": CognitiveContext()
     }
 
     while True:

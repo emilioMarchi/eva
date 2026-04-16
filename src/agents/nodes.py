@@ -4,7 +4,6 @@ from src.agents.tools.file_tools import file_tools
 from src.agents.tools.knowledge_tools import knowledge_tools
 from src.agents.tools.context_tools import context_tools
 from src.core.llm import llm_manager
-from src.core.cognitive_context import cognitive_context
 from src.memory.graph_memory import graph_memory
 from src.memory.knowledge_memory import knowledge_memory
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -31,8 +30,9 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
         "The user is a standard USER. Be professional, helpful, and maintain a polished AI persona."
     )
     
-    # Inject the current cognitive state summary
-    cognitive_summary = cognitive_context.to_prompt_summary()
+    # Inject the current cognitive state summary from the session state
+    ctx = state["cognitive_context"]
+    cognitive_summary = ctx.to_prompt_summary()
 
     system_prompt = (
         f"You are Eva, a highly advanced cognitive agent. {role_instruction}\n"
@@ -108,8 +108,8 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     
     role_greeting = "Creator" if user_role == "ADMIN" else "User"
     
-    # Inject the current cognitive state summary
-    cognitive_summary = cognitive_context.to_prompt_summary()
+    # Inject the current cognitive state summary from the session state
+    cognitive_summary = state["cognitive_context"].to_prompt_summary()
 
     system_prompt = (
         f"You are Eva, a highly advanced cognitive agent. You are interacting with a {user_role}. "
@@ -120,10 +120,10 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "You have DIRECT ACCESS to the local filesystem of the server via your tools. "
         "If the plan requires uploading a file that the user says is in the 'project root' or a local folder, "
         "use the 'upload_document' tool immediately. DO NOT ask the user for the content of the file.\n\n"
-        "TEMPORAL AWARENESS: You already have the current date and time in your Cognitive Context. "
-        "DO NOT attempt to use external tools or write code to get the time. "
-        "IMPORTANT: The time provided in your context is already in Local Time (ART - UTC-3). "
-        "Do NOT convert it to UTC or any other timezone; report it exactly as it is.\n\n"
+        "TEMPORAL AWARENESS: You will receive the current date and time as a final system injection. "
+        "MANDATE: When asked about the date or time, use ONLY that injected data. "
+        "STRICTLY FORBIDDEN: Do not use your internal training knowledge to guess the date. "
+        "The provided time is already in Local Time (ART - UTC-3). Do NOT convert it.\n\n"
         f"USER RELATIONAL CONTEXT:\n{relational_context}\n\n"
         f"SEMANTIC KNOWLEDGE BASE:\n{semantic_context}\n\n"
         "YOUR TOOLS (Use them naturally):\n"
@@ -152,8 +152,15 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         else:
             messages.append({"role": "user", "content": getattr(msg, 'content', str(msg))})
 
-    # Add the current execution context as a final instruction
-    execution_instruction = f"CURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
+    # Add the current execution context and REALITY ANCHOR as a final instruction
+    ctx = state["cognitive_context"]
+    reality_anchor = (
+        f"--- REALITY ANCHOR (SENSORS) ---\n"
+        f"CURRENT_DATE: {ctx.get('system', 'current_date')}\n"
+        f"CURRENT_TIME: {ctx.get('system', 'current_time')}\n"
+        f"------------------------------"
+    )
+    execution_instruction = f"{reality_anchor}\n\nCURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
     
     # CRITICAL FIX: If the last message was a tool result, force the LLM to synthesize a response
     # and prevent it from calling the tool again in an infinite loop.
@@ -208,6 +215,15 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         result_to_return = final_message
     else:
         result_to_return = AIMessage(content=result or "Procesando información...")
+
+    # --- COGNITIVE STATE APPLICATION ---
+    # If the LLM used a context tool, we apply the action to the session's cognitive_context
+    if hasattr(result_to_return, "tool_calls") and result_to_return.tool_calls:
+        # Note: The actual tool execution happens in tool_execution_node, 
+        # but we need to handle the 'action' returned by context_tools here 
+        # because the tool_execution_node only returns the result of the function.
+        # We will handle the state update in the tool_execution_node for better flow.
+        pass
 
     # Logic to determine if we should advance to the next step
     # If the last message was a tool result and we just synthesized a response, 
@@ -295,18 +311,31 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     tz = pytz.timezone('America/Argentina/Buenos_Aires')
     now = datetime.datetime.now(tz)
     
-    # Explicitly label the time as Local Time (ART) to prevent the LLM from assuming UTC
-    cognitive_context.update("system", "current_time", f"{now.strftime('%H:%M:%S')} (Hora Local ART - UTC-3)")
-    cognitive_context.update("system", "current_date", now.strftime("%Y-%m-%d"))
+    # Use the session-specific cognitive context from the state
+    ctx = state["cognitive_context"]
+    ctx.update("system", "current_time", f"{now.strftime('%H:%M:%S')} (Hora Local ART - UTC-3)")
+    ctx.update("system", "current_date", now.strftime("%Y-%m-%d"))
     
     # 2. Relational retrieval (Neo4j)
-    relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name)
+    # OPTIMIZATION: Only perform relational retrieval if the input suggests a need for structured data.
+    # This avoids expensive LLM calls for simple greetings or trivial interactions.
+    relational_context = "No specific relational memory needed for this interaction."
+    
+    # Simple heuristic to detect if relational retrieval is needed
+    relational_keywords = ["quién", "qué es", "cómo se relaciona", "historial", "conexión", "vínculo", "pertenece", "familia", "trabajo"]
+    needs_relational = any(kw in user_input.lower() for kw in relational_keywords) or len(user_input.split()) > 5
+    
+    if needs_relational:
+        print("🔗 [Memory] Relational intent detected. Querying Neo4j...")
+        relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name)
+    else:
+        print("⚡ [Memory] Trivial intent detected. Skipping Neo4j retrieval to reduce latency.")
     
     # 3. PROACTIVE SEMANTIC RETRIEVAL
-    # Instead of waiting for the agent to call the tool, we pre-fetch relevant 
-    # knowledge to ensure the agent always has context.
-    print("📡 [Memory] Proactively retrieving semantic context...")
-    semantic_context = await knowledge_memory.retrieve_knowledge(user_input, top_k=5)
+    # OPTIMIZATION: Proactive RAG is now DISABLED. 
+    # The agent will use the 'search_knowledge' tool if it decides it needs semantic information.
+    print("⚡ [Memory] Proactive RAG disabled. Agent will use tools if needed.")
+    semantic_context = "No proactive semantic context retrieved. Use 'search_knowledge' tool if needed."
     
     return {
         "context": {
@@ -363,6 +392,20 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
                 result = await file_tools.download_document(**args)
             elif tool_name == "search_knowledge":
                 result = await knowledge_tools.search_knowledge(**args)
+            elif tool_name == "update_cognitive_context":
+                result = await context_tools.update_cognitive_context(**args)
+                if result.get("success"):
+                    state["cognitive_context"].update(result["category"], result["key"], result["value"])
+            elif tool_name == "add_cognitive_note":
+                result = await context_tools.add_cognitive_note(**args)
+                if result.get("success"):
+                    state["cognitive_context"].add_note(result["note"])
+            elif tool_name == "query_cognitive_context":
+                result = await context_tools.query_cognitive_context(**args)
+                if result.get("success") and result.get("action") == "query":
+                    # For queries, we replace the action dict with the actual data from state
+                    ctx = state["cognitive_context"]
+                    result["data"] = ctx.get(result["category"], result.get("key"))
             else:
                 result = {"success": False, "error": f"Tool {tool_name} not found."}
             
@@ -380,24 +423,28 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
 async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     """
     Extracts new entities and relationships from the conversation and saves them to Neo4j.
+    Optimized to run as a background task to avoid blocking the user response.
     """
-    print("💾 [Memory] Extracting and saving new knowledge...")
+    print("💾 [Memory] Scheduling background knowledge extraction...")
     
-    # We analyze the last exchange (User input + Eva's final response)
     if len(state["messages"]) < 2:
         return {}
         
     last_user_msg = state["messages"][-2].content if isinstance(state["messages"][-2], HumanMessage) else ""
     last_ai_msg = state["messages"][-1].content if isinstance(state["messages"][-1], AIMessage) else ""
-    
     user_name = state.get("user_name", "User")
     text_to_analyze = f"User ({user_name}): {last_user_msg}\nEva: {last_ai_msg}"
+
+    # We create a background task to avoid blocking the main response flow
+    async def background_extract():
+        try:
+            executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze)
+            if executed_queries:
+                print(f"✅ [Background] Saved {len(executed_queries)} new relations to the graph.")
+        except Exception as e:
+            print(f"❌ [Background] Memory extraction failed: {str(e)}")
+
+    import asyncio
+    asyncio.create_task(background_extract())
     
-    # We pass the user_name to the extraction logic if needed, 
-    # but for now we ensure the LLM knows who the user is in the text.
-    executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze)
-    
-    if executed_queries:
-        print(f"✅ Saved {len(executed_queries)} new relations to the graph.")
-    
-    return {"artifacts": {"last_memory_update": executed_queries}}
+    return {"artifacts": {"memory_extraction": "scheduled"}}

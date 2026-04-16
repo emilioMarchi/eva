@@ -84,5 +84,5 @@ class CognitiveContext:
         )
         return summary
 
-# Global instance for the agent's session
-cognitive_context = CognitiveContext()
+# Global instance removed to prevent state leakage between users.
+# This class should now be instantiated within the AgentState.

@@ -1,5 +1,4 @@
 from typing import Dict, Any, Optional
-from src.core.cognitive_context import cognitive_context
 
 class ContextManagementTools:
     """
@@ -62,21 +61,38 @@ class ContextManagementTools:
 
     @staticmethod
     async def update_cognitive_context(category: str, key: str, value: str) -> Dict[str, Any]:
-        """Updates the global cognitive context instance."""
-        cognitive_context.update(category, key, value)
-        return {"success": True, "message": f"Cognitive context updated: {category}.{key} = {value}"}
+        """
+        Validates the update request. 
+        The actual state update is performed by the executor_node using the AgentState.
+        """
+        valid_categories = ['system', 'operational', 'telemetry', 'metacognition', 'session_config']
+        if category not in valid_categories:
+            return {"success": False, "error": f"Invalid category. Must be one of {valid_categories}"}
+        
+        return {"success": True, "action": "update", "category": category, "key": key, "value": value}
 
     @staticmethod
     async def add_cognitive_note(note: str) -> Dict[str, Any]:
-        """Adds a note to the metacognition stream."""
-        cognitive_context.add_note(note)
-        return {"success": True, "message": f"Internal note added: {note}"}
+        """
+        Validates the note request.
+        The actual state update is performed by the executor_node using the AgentState.
+        """
+        if not note or len(note) < 2:
+            return {"success": False, "error": "Note is too short or empty."}
+            
+        return {"success": True, "action": "add_note", "note": note}
 
     @staticmethod
     async def query_cognitive_context(category: str, key: Optional[str] = None) -> Dict[str, Any]:
-        """Queries the global cognitive context instance."""
-        result = cognitive_context.get(category, key)
-        return {"success": True, "data": result}
+        """
+        Requests a query from the cognitive context.
+        The executor_node will retrieve the data from the AgentState.
+        """
+        valid_categories = ['system', 'operational', 'telemetry', 'metacognition', 'session_config']
+        if category not in valid_categories:
+            return {"success": False, "error": f"Invalid category. Must be one of {valid_categories}"}
+            
+        return {"success": True, "action": "query", "category": category, "key": key}
 
 # Global instance
 context_tools = ContextManagementTools()

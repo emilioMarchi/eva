@@ -2,6 +2,7 @@ from typing import Annotated, List, TypedDict, Dict, Any, Optional
 from pydantic import BaseModel, Field
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
+from src.core.cognitive_context import CognitiveContext
 
 class AgentState(TypedDict):
     """
@@ -51,7 +52,7 @@ class AgentState(TypedDict):
     )
     
     # The agent's internal cognitive state (self-awareness, config, real-time telemetry)
-    cognitive_context: Dict[str, Any] = Field(
-        default_factory=dict,
+    cognitive_context: CognitiveContext = Field(
+        default_factory=CognitiveContext,
         description="The agent's internal consciousness state, including operational data and metacognition"
     )
