@@ -14,6 +14,7 @@ from src.agents.state import AgentState
 from src.core.cognitive_context import CognitiveContext
 from src.core.database import db_manager
 from src.core.storage_manager import storage_manager
+from src.core.auth import auth_manager, UserContext
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
 
 app = FastAPI(title="Eva Cognitive Server", version="2.0.0-beta")
@@ -123,7 +124,7 @@ session_manager = SessionManager()
 
 # --- WebSocket Logic ---
 
-async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asyncio.Queue, output_queue: asyncio.Queue):
+async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asyncio.Queue, output_queue: asyncio.Queue, user_context: UserContext):
     """
     Background loop that processes messages from the queue and runs the LangGraph.
     """
@@ -132,8 +133,11 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
     if not state:
         state = {
             "messages": [],
-            "user_name": "User",
-            "user_role": "USER",
+            "user_name": user_context.name,
+            "user_role": user_context.role,
+            "user_id": user_context.uid,
+            "user_permissions": user_context.permissions,
+            "user_profile": user_context.preferences,
             "plan": None,
             "context": {},
             "current_step": 0,
@@ -141,6 +145,16 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
             "is_complete": False,
             "cognitive_context": CognitiveContext()
         }
+    else:
+        # Update state with current authenticated user context to ensure consistency
+        state["user_name"] = user_context.name
+        state["user_role"] = user_context.role
+        state["user_id"] = user_context.uid
+        state["user_permissions"] = user_context.permissions
+        state["user_profile"] = user_context.preferences
+
+    # Load Personality Configuration from Firestore
+    await state["cognitive_context"].load_personality_from_config()
 
     try:
         while True:
@@ -222,14 +236,26 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
         await session_manager.save_session(session_id, state)
 
 @app.websocket("/ws/eva")
-async def websocket_endpoint(websocket: WebSocket, session_id: str = Query(..., description="Unique ID for the user session")):
+async def websocket_endpoint(
+    websocket: WebSocket, 
+    session_id: str = Query(..., description="Unique ID for the user session"),
+    token: str = Query(..., description="JWT Access Token")
+):
+    # 1. Security Handshake: Validate JWT
+    user_context = await auth_manager.decode_token(token)
+    if not user_context:
+        await websocket.close(code=1008) # Policy Violation
+        print(f"❌ Connection rejected: Invalid or expired token for session {session_id}")
+        return
+
     await websocket.accept()
-    print(f"🔌 WebSocket connection established. Session: {session_id}")
+    print(f"🔌 Secure WebSocket connection established. User: {user_context.name} ({user_context.role}) | Session: {session_id}")
 
     input_queue = asyncio.Queue()
     output_queue = asyncio.Queue()
 
-    loop_task = asyncio.create_task(eva_agent_loop(websocket, session_id, input_queue, output_queue))
+    # Pass user_context to the agent loop to initialize the state
+    loop_task = asyncio.create_task(eva_agent_loop(websocket, session_id, input_queue, output_queue, user_context))
 
     try:
         async def read_from_client():

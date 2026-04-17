@@ -335,6 +335,7 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     print("🔍 [Memory] Performing Consciousness Pulse...")
     user_input = state["messages"][-1].content if state["messages"] else ""
     user_name = state.get("user_name", "User")
+    user_id = state.get("user_id", None)
     
     # 1. Update Cognitive Context with real-time data (The Pulse)
     import datetime
@@ -358,7 +359,7 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     # This ensures that relational context is always available to the agent,
     # allowing for real-time personalization and memory-driven responses.
     print("🔗 [Memory] Activating Relational Memory Pulse...")
-    relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name)
+    relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name, user_id=user_id)
     
     # 3. PROACTIVE SEMANTIC RETRIEVAL
     # OPTIMIZATION: Proactive RAG is now DISABLED. 
@@ -376,6 +377,7 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
 async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     """
     Executes the tools requested by the LLM using a dynamic tool registry.
+    Includes a Permission Middleware to enforce RBAC.
     """
     print("🛠️ [Tools] Executing requested tools...")
     
@@ -386,6 +388,15 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     last_message = messages[-1]
     if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
         return {}
+
+    # --- PERMISSION MIDDLEWARE ---
+    # Define security levels for tools
+    PUBLIC_TOOLS = ["search_knowledge", "list_files_in_folder", "query_cognitive_context"]
+    OPERATIONAL_TOOLS = ["upload_document", "create_document"]
+    CRITICAL_TOOLS = ["delete_document", "update_cognitive_context", "add_cognitive_note"]
+
+    user_role = state.get("user_role", "USER")
+    user_perms = state.get("user_permissions", [])
 
     tool_responses = []
     for tool_call in last_message.tool_calls:
@@ -408,12 +419,20 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
         print(f"📦 [ARGS] {args}")
         
         try:
-            # 1. Execute tool from registry
-            tool_func = TOOL_REGISTRY.get(tool_name)
-            if not tool_func:
-                result = {"success": False, "error": f"Tool {tool_name} not found in registry."}
+            # 1. Permission Check
+            if tool_name in CRITICAL_TOOLS and user_role != "ADMIN":
+                result = {"success": False, "error": f"Security Error: Tool '{tool_name}' requires ADMIN privileges."}
+                print(f"🚨 [SECURITY] Blocked critical tool {tool_name} for user {user_role}")
+            elif tool_name in OPERATIONAL_TOOLS and "can_write" not in user_perms:
+                result = {"success": False, "error": f"Security Error: You do not have 'can_write' permission to use '{tool_name}'."}
+                print(f"🚨 [SECURITY] Blocked operational tool {tool_name} for user without can_write")
             else:
-                result = await tool_func(**args)
+                # 2. Execute tool from registry
+                tool_func = TOOL_REGISTRY.get(tool_name)
+                if not tool_func:
+                    result = {"success": False, "error": f"Tool {tool_name} not found in registry."}
+                else:
+                    result = await tool_func(**args)
                 
                 # 2. Handle State-Dependent Side Effects (Cognitive Context)
                 # Since tools are pure, the node applies the changes to the AgentState
@@ -439,6 +458,7 @@ async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     """
     Extracts new entities and relationships from the conversation and saves them to Neo4j.
     Optimized to run as a background task to avoid blocking the user response.
+    Multi-tenant aware: Uses user_id for data isolation.
     """
     print("💾 [Memory] Scheduling background knowledge extraction...")
     
@@ -448,14 +468,15 @@ async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     last_user_msg = state["messages"][-2].content if isinstance(state["messages"][-2], HumanMessage) else ""
     last_ai_msg = state["messages"][-1].content if isinstance(state["messages"][-1], AIMessage) else ""
     user_name = state.get("user_name", "User")
+    user_id = state.get("user_id", None)
     text_to_analyze = f"User ({user_name}): {last_user_msg}\nEva: {last_ai_msg}"
 
     # We create a background task to avoid blocking the main response flow
     async def background_extract():
         try:
-            executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze)
+            executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze, user_id=user_id)
             if executed_queries:
-                print(f"✅ [Background] Saved {len(executed_queries)} new relations to the graph.")
+                print(f"✅ [Background] Saved {len(executed_queries)} new relations to the graph for user {user_id}.")
         except Exception as e:
             print(f"❌ [Background] Memory extraction failed: {str(e)}")
 
