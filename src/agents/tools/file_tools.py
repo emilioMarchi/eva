@@ -70,6 +70,36 @@ class FileManagementTools:
                         "required": ["remote_path", "local_destination_dir"]
                     }
                 }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "request_local_file",
+                    "description": "Requests a file from the user's local machine using a search pattern. The client will find the best match (fuzzy search) and upload it to the cloud storage.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "description": "The name or part of the name of the file to search for (e.g., 'planificacion')."},
+                            "destination_folder": {"type": "string", "description": "The folder in cloud storage where the file should be saved."}
+                        },
+                        "required": ["pattern", "destination_folder"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "create_document",
+                    "description": "Creates a new document in cloud storage with provided content. Use this to save summaries, plans, or generated reports.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string", "description": "The full text content of the document."},
+                            "remote_path": {"type": "string", "description": "The path and filename where the document should be saved (e.g., 'reports/summary.txt')."}
+                        },
+                        "required": ["content", "remote_path"]
+                    }
+                }
             }
         ]
 
@@ -199,6 +229,43 @@ class FileManagementTools:
             if success:
                 return {"success": True, "message": f"File '{remote_path}' deleted successfully."}
             return {"success": False, "error": "File not found in storage."}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    @staticmethod
+    async def request_local_file(pattern: str, destination_folder: str) -> Dict[str, Any]:
+        """
+        Triggers a request to the remote client to find and upload a file.
+        Note: The actual upload is handled by the client-server WebSocket bridge.
+        """
+        return {
+            "success": True, 
+            "message": f"I have sent a request to your local machine to find a file matching '{pattern}' and upload it to '{destination_folder}'. I will process it as soon as it arrives."
+        }
+
+    @staticmethod
+    async def create_document(content: str, remote_path: str) -> Dict[str, Any]:
+        """
+        Creates a new document in cloud storage from a string of content.
+        """
+        try:
+            filename = os.path.basename(remote_path)
+            # Convert content to bytes
+            data = content.encode('utf-8')
+            
+            # Use the storage manager to upload bytes directly
+            url = await storage_manager.upload_from_bytes(
+                data=data,
+                remote_path=remote_path,
+                filename=filename,
+                content_type="text/plain"
+            )
+            
+            return {
+                "success": True,
+                "message": f"Document created successfully at {remote_path}",
+                "url": url
+            }
         except Exception as e:
             return {"success": False, "error": str(e)}
 

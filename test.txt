@@ -17,3 +17,7 @@ Fase 4: Verificación de la integridad de los "clusters" mediante consultas de p
 
 Resultados Esperados
 Se estima que, una vez corregidos los errores de visualización y optimizada la carga de los documentos de prueba, el sistema podrá procesar hasta 1.5 millones de relaciones por segundo. Esto permitirá a los especialistas en infraestructura digital realizar un seguimiento en tiempo real de la evolución del ecosistema, garantizando que cada entidad esté vinculada de forma autónoma y eficiente dentro del esquema general del proyecto.
+
+Algo.
+
+otra cosa

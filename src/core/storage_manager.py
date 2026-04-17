@@ -62,6 +62,40 @@ class StorageManager:
             
         return public_url
 
+    async def upload_from_bytes(self, data: bytes, remote_path: str, filename: str, content_type: str = "application/octet-stream", metadata: Optional[Dict[str, Any]] = None) -> str:
+        """
+        Uploads raw bytes to cloud storage. Used for files sent from the remote client.
+        """
+        bucket = await self._get_bucket()
+        blob = bucket.blob(remote_path)
+        
+        print(f"📤 Uploading bytes to {remote_path}...")
+        blob.upload_from_string(data, content_type=content_type)
+        
+        blob.make_public()
+        public_url = blob.public_url
+        
+        try:
+            firestore_client = await db_manager.get_firestore_db()
+            doc_id = remote_path.replace("/", "_").replace(".", "_")
+            
+            doc_data = {
+                "storage_path": remote_path,
+                "public_url": public_url,
+                "filename": filename,
+                "size": len(data),
+                "content_type": content_type,
+                "updated_at": firestore.SERVER_TIMESTAMP,
+                **(metadata or {})
+            }
+            
+            firestore_client.collection("documents").document(doc_id).set(doc_data, merge=True)
+            print(f"📝 Registered {remote_path} (from bytes) in Firestore.")
+        except Exception as e:
+            print(f"⚠️ Warning: Failed to register bytes upload in Firestore: {str(e)}")
+            
+        return public_url
+
     async def download_file(self, remote_path: str, local_path: str) -> bool:
         """
         Downloads a file from cloud storage to a local path.

@@ -87,11 +87,17 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
     messages.append({"role": "user", "content": f"Task: {user_input}"})
     
     # Use the reasoning model (Gemini Pro) for planning
-    plan_text = await llm_manager.call_llm(
+    plan_result = await llm_manager.call_llm(
         messages=messages, 
         model_type="reasoning", 
         system_prompt=system_prompt
     )
+    
+    # Ensure we have a string for splitting, handle cases where LLM returns a Message object
+    if hasattr(plan_result, "content"):
+        plan_text = plan_result.content or ""
+    else:
+        plan_text = plan_result if isinstance(plan_result, str) else str(plan_result)
     
     # Convert the text list into a Python list
     plan = [step.strip() for step in plan_text.split("\n") if step.strip()]
@@ -151,6 +157,9 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "you MUST start your response with the token '[FINAL_ANSWER]'. This is the only way to signal the system to terminate the process.\n\n"
         f"TREATMENT: Address the user as '{role_greeting}' if appropriate. "
         "Be concise and direct. Deliver the result naturally without mentioning 'steps' or 'execution phases'.\n\n"
+        "CONSCIOUSNESS STREAMING: You must use <thought> tags to express your internal reasoning, "
+        "analysis of tool results, or self-corrections. Everything inside <thought>...</thought> "
+        "will be treated as your internal monologue. Your final answer to the user must be OUTSIDE these tags.\n\n"
         "LANGUAGE REQUIREMENT: You MUST respond in the user's preferred language (Spanish) or the language they are using."
     )
     
@@ -345,15 +354,11 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     # This avoids expensive LLM calls for simple greetings or trivial interactions.
     relational_context = "No specific relational memory needed for this interaction."
     
-    # Simple heuristic to detect if relational retrieval is needed
-    relational_keywords = ["quién", "qué es", "cómo se relaciona", "historial", "conexión", "vínculo", "pertenece", "familia", "trabajo"]
-    needs_relational = any(kw in user_input.lower() for kw in relational_keywords) or len(user_input.split()) > 5
-    
-    if needs_relational:
-        print("🔗 [Memory] Relational intent detected. Querying Neo4j...")
-        relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name)
-    else:
-        print("⚡ [Memory] Trivial intent detected. Skipping Neo4j retrieval to reduce latency.")
+    # ACTIVE GRAPH MEMORY: We now query Neo4j on every single turn.
+    # This ensures that relational context is always available to the agent,
+    # allowing for real-time personalization and memory-driven responses.
+    print("🔗 [Memory] Activating Relational Memory Pulse...")
+    relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name)
     
     # 3. PROACTIVE SEMANTIC RETRIEVAL
     # OPTIMIZATION: Proactive RAG is now DISABLED. 

@@ -12,7 +12,7 @@ Implementar un ciclo cerrado y funcional de:
 
 ### 1. Inteligencia Artificial (Cerebro)
 *   **Google AI Studio / Vertex AI:** Acceso a Gemini 2.5 Pro (Director) y Gemini 2.5 Flash (Narrador).
-*   **Gemma 4:** Modelos 31B (Razonamiento) y 26B A4B (Interacción/Velocidad).
+*   **Gemma 4:** Modelos 31B (Razonamiento) y 26B A4B (Interacciónizelocidad).
 *   **LiteLLM:** Capa de abstracción para gestionar los prompts y el cambio de modelos.
 
 ### 2. Almacenamiento de Datos (La Trinidad)

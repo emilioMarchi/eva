@@ -1,58 +1,259 @@
 import asyncio
-from langchain_core.messages import HumanMessage
-from src.agents.graph import eva_graph
-from src.agents.state import AgentState
-from src.core.cognitive_context import CognitiveContext
+import json
+import sys
+import uuid
+import websockets
+import os
+import base64
+from thefuzz import process
+from colorama import init, Fore, Style
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 
-async def run_eva():
-    print("--- 🤖 Eva Cognitive Agent: Test Bench ---")
-    print("Type 'exit' or 'quit' to stop the agent.\n")
-    
-    # Initialize a persistent state for the session
-    state: AgentState = {
-        "messages": [],
-        "user_name": "Emilio",
-        "user_role": "ADMIN",
-        "plan": None,
-        "context": {},
-        "current_step": 0,
-        "artifacts": {},
-        "is_complete": False,
-        "cognitive_context": CognitiveContext()
-    }
+# Initialize colorama for cross-platform terminal colors
+init(autoreset=True)
 
-    while True:
-        user_input = input("\n👤 You: ")
-        if user_input.lower() in ["exit", "quit"]:
-            print("👋 Shutting down Eva. Goodbye!")
-            break
-        
-        # Add user message to state
-        state["messages"].append(HumanMessage(content=user_input))
-        
-        print("\n🚀 Eva is thinking...")
-        
-        # Run the graph and stream updates
-        # We use astream to see the progress of each node
-        async for event in eva_graph.astream(state, stream_mode="updates"):
-            for node_name, update in event.items():
-                # Print the node that is currently executing
-                print(f"\n--- Node: {node_name} ---")
+class EvaFileWatcher(FileSystemEventHandler):
+    """
+    Watches the local filesystem for changes and notifies the server.
+    """
+    def __init__(self, client, authorized_dir):
+        self.client = client
+        self.authorized_dir = authorized_dir
+
+    def on_modified(self, event):
+        if not event.is_directory:
+            self._notify_server("modified", event.src_path)
+
+    def on_created(self, event):
+        if not event.is_directory:
+            self._notify_server("created", event.src_path)
+
+    def on_deleted(self, event):
+        if not event.is_directory:
+            self._notify_server("deleted", event.src_path)
+
+    def _notify_server(self, event_type, full_path):
+        rel_path = os.path.relpath(full_path, self.authorized_dir)
+        # Avoid notifying about temporary files or the .venv folder
+        if ".venv" in rel_path or rel_path.startswith("."):
+            return
+            
+        # Since this is called from a synchronous watchdog thread, 
+        # we use a thread-safe way to put the message in the event loop
+        asyncio.run_coroutine_threadsafe(
+            self.client.send_file_event(event_type, rel_path),
+            self.client.loop
+        )
+
+class EvaClient:
+    """
+    Remote Client for the Eva Cognitive Server.
+    Handles WebSocket communication, event streaming, and user interaction.
+    """
+    def __init__(self, server_url="ws://localhost:8000/ws/eva", session_id=None):
+        # Authorized directory for file access (Security Boundary)
+        self.authorized_dir = os.getcwd() 
+        self.server_url = server_url
+        self.session_id = session_id or f"session_{uuid.uuid4().hex[:8]}"
+        self.websocket = None
+        self.is_running = True
+
+    async def connect(self):
+        """Establishes connection to the Eva Server."""
+        url = f"{self.server_url}?session_id={self.session_id}"
+        try:
+            self.websocket = await websockets.connect(url)
+            print(f"{Fore.CYAN}🔌 Connected to Eva Server | Session: {self.session_id}")
+            print(f"{Fore.GREEN}🚀 Eva is online. Type 'exit' to quit.\n")
+        except Exception as e:
+            print(f"{Fore.RED}❌ Connection failed: {str(e)}")
+            sys.exit(1)
+
+    async def receive_messages(self):
+        """
+        Listens for events from the server and handles them based on type.
+        Implements the 'Narrator' and 'Token Streaming' UX.
+        """
+        try:
+            async for message in self.websocket:
+                data = json.loads(message)
+                msg_type = data.get("type")
+
+                if msg_type == "status":
+                    # The Narrator: Node transitions
+                    node = data.get("node", "system")
+                    text = data.get("message", "")
+                    print(f"\n{Fore.YELLOW}🧐 [{node}] {text}")
+
+                elif msg_type == "token":
+                    # Token Streaming: Print word by word
+                    content = data.get("content", "")
+                    print(content, end="", flush=True)
+
+                elif msg_type == "chat":
+                    # Final synthesized response
+                    content = data.get("content", "")
+                    print(f"\n{Fore.MAGENTA}Eva: {content}")
                 
-                # If the node added messages, print the last one
-                if "messages" in update:
-                    last_msg = update["messages"][-1]
-                    print(f"💬 {last_msg.content}")
+                elif msg_type == "command":
+                    action = data.get("action")
+                    if action == "find_file":
+                        pattern = data.get("pattern", "")
+                        dest_folder = data.get("destination_folder", "uploads")
+                        await self.handle_find_file(pattern, dest_folder)
+                    else:
+                        print(f"\n{Fore.BLUE}🛠️ Server Request: {action}")
+
+        except websockets.exceptions.ConnectionClosed:
+            print(f"\n{Fore.RED}🔌 Connection lost. Server closed the connection.")
+            self.is_running = False
+
+    async def handle_find_file(self, pattern: str, destination_folder: str):
+        """
+        Performs a fuzzy search in the local directory and uploads the best match.
+        """
+        print(f"\n{Fore.CYAN}🔍 Eva is searching for a file matching: '{pattern}'...")
+        
+        try:
+            # 1. List all files in authorized directory
+            all_files = []
+            for root, _, files in os.walk(self.authorized_dir):
+                for file in files:
+                    # Get relative path for the search
+                    full_path = os.path.join(root, file)
+                    rel_path = os.path.relpath(full_path, self.authorized_dir)
+                    all_files.append(rel_path)
+
+            if not all_files:
+                await self.websocket.send(json.dumps({
+                    "type": "chat", 
+                    "content": f"I couldn't find any files in the local directory to search."
+                }))
+                return
+
+            # 2. Fuzzy Match to find the best candidate
+            best_match, score = process.extractOne(pattern, all_files)
+            
+            # Threshold for matching (e.g., 60%)
+            if score < 60:
+                print(f"{Fore.RED}❌ No confident match found for '{pattern}' (Best score: {score}%)")
+                await self.websocket.send(json.dumps({
+                    "type": "chat", 
+                    "content": f"I searched for '{pattern}' but couldn't find a file with a high enough similarity."
+                }))
+                return
+
+            print(f"{Fore.GREEN}✅ Found best match: {best_match} (Score: {score}%)")
+            
+            # 3. Security Validation: Prevent Path Traversal
+            # Resolve absolute paths to avoid ../ tricks
+            abs_authorized = os.path.abspath(self.authorized_dir)
+            abs_target = os.path.abspath(os.path.join(self.authorized_dir, best_match))
+            
+            # Verify that the target path is actually inside the authorized directory
+            if os.path.commonpath([abs_authorized]) != os.path.commonpath([abs_authorized, abs_target]):
+                print(f"{Fore.RED}🚨 SECURITY ALERT: Path traversal attempt detected!")
+                print(f"{Fore.RED}Target: {abs_target} is outside of {abs_authorized}")
+                await self.websocket.send(json.dumps({
+                    "type": "chat", 
+                    "content": "Security Error: The requested file is outside the authorized directory boundary."
+                }))
+                return
+
+            # Now it's safe to read the file
+            with open(abs_target, "rb") as f:
+                file_content = f.read()
+            
+            # Encode to base64 for WebSocket transmission
+            encoded_content = base64.b64encode(file_content).decode('utf-8')
+            filename = os.path.basename(best_match)
+
+            upload_payload = {
+                "type": "file_upload",
+                "filename": filename,
+                "content": encoded_content,
+                "destination_folder": destination_folder
+            }
+            
+            await self.websocket.send(json.dumps(upload_payload))
+            print(f"{Fore.CYAN}📤 Uploading {filename} to Eva's cloud storage...")
+
+        except Exception as e:
+            print(f"{Fore.RED}❌ Error during fuzzy search/upload: {str(e)}")
+            await self.websocket.send(json.dumps({
+                "type": "chat", 
+                "content": f"An error occurred while trying to find and upload the file: {str(e)}"
+            }))
+
+    async def send_messages(self):
+        """Handles user input and sends it to the server."""
+        while self.is_running:
+            try:
+                # Use run_in_executor to prevent input() from blocking the event loop
+                user_input = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: input(f"{Fore.WHITE}👤 You: ")
+                )
+
+                if user_input.lower() in ["exit", "quit"]:
+                    await self.websocket.close()
+                    self.is_running = False
+                    break
+
+                if not user_input.strip():
+                    continue
+
+                # Send as JSON protocol
+                payload = {
+                    "type": "chat",
+                    "content": user_input
+                }
+                await self.websocket.send(json.dumps(payload))
                 
-                # If the node updated the plan, print it
-                if "plan" in update:
-                    print(f"📋 Plan: {update['plan']}")
-                
-                # Update the local state incrementally
-                state.update(update)
+            except Exception as e:
+                print(f"{Fore.RED}❌ Error sending message: {str(e)}")
+                break
+
+    async def send_file_event(self, event_type: str, rel_path: str):
+        """Sends a filesystem event to the server."""
+        try:
+            payload = {
+                "type": "file_event",
+                "event": event_type,
+                "path": rel_path
+            }
+            await self.websocket.send(json.dumps(payload))
+            print(f"\n{Fore.BLUE}🔔 [Watcher] Notified server: {event_type} -> {rel_path}")
+        except Exception as e:
+            print(f"{Fore.RED}❌ Error notifying file event: {str(e)}")
+
+    async def run(self):
+        """Main entry point for the client."""
+        self.loop = asyncio.get_running_loop()
+        await self.connect()
+        
+        # Setup File Watcher
+        event_handler = EvaFileWatcher(self, self.authorized_dir)
+        observer = Observer()
+        observer.schedule(event_handler, self.authorized_dir, recursive=True)
+        observer.start()
+        print(f"{Fore.CYAN}👀 LocalWatcher active in: {self.authorized_dir}")
+
+        try:
+            # Run receiver and sender concurrently
+            await asyncio.gather(
+                self.receive_messages(),
+                self.send_messages()
+            )
+        finally:
+            observer.stop()
+            observer.join()
 
 if __name__ == "__main__":
+    client = EvaClient()
     try:
-        asyncio.run(run_eva())
+        asyncio.run(client.run())
     except KeyboardInterrupt:
-        print("\n👋 Interrupted by user. Goodbye!")
+        print(f"\n{Fore.YELLOW}👋 Disconnecting from Eva...")
+    except Exception as e:
+        print(f"{Fore.RED}❌ Fatal Client Error: {str(e)}")
