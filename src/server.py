@@ -126,11 +126,14 @@ class SessionManager:
 
 session_manager = SessionManager()
 
-# --- WebSocket Logic ---
+# Global registry to maintain agent loops across reconnections
+# Format: { session_id: {"loop_task": Task, "input_queue": Queue, "output_queue": Queue, "user_context": UserContext} }
+ACTIVE_SESSIONS = {}
 
-async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asyncio.Queue, output_queue: asyncio.Queue, user_context: UserContext):
+async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_queue: asyncio.Queue, user_context: UserContext):
     """
     Background loop that processes messages from the queue and runs the LangGraph.
+    Now decoupled from a specific WebSocket instance to allow reconnections.
     """
     # Initialize or recover state
     state = await session_manager.load_session(session_id)
@@ -198,27 +201,39 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
                         "destination_folder": dest
                     })
 
-                # Token Streaming with Consciousness Parsing
+                # Token Streaming with Robust State-Based Parsing
                 if kind == "on_chat_model_stream":
                     content = event["data"]["chunk"].content
                     if content:
-                        # Handle consciousness tags
-                        if "<thought>" in content:
-                            is_thinking = True
-                            content = content.replace("<thought>", "")
-                        
-                        if "</thought>" in content:
-                            is_thinking = False
-                            parts = content.split("</thought>")
-                            if parts[0]:
-                                await output_queue.put({"type": "status", "node": "consciousness", "message": parts[0]})
-                            content = parts[1] if len(parts) > 1 else ""
-
-                        if content:
-                            if is_thinking:
-                                await output_queue.put({"type": "status", "node": "consciousness", "message": content})
+                        # State-based parsing to avoid XML leaks
+                        while content:
+                            if not is_thinking:
+                                if "<thought>" in content:
+                                    parts = content.split("<thought>", 1)
+                                    if parts[0]:
+                                        await output_queue.put({"type": "token", "content": parts[0]})
+                                    is_thinking = True
+                                    content = parts[1]
+                                else:
+                                    # Send as normal token until we hit a tag
+                                    if "</thought>" in content:
+                                        parts = content.split("</thought>", 1)
+                                        await output_queue.put({"type": "token", "content": parts[0]})
+                                        is_thinking = False
+                                        content = parts[1]
+                                    else:
+                                        await output_queue.put({"type": "token", "content": content})
+                                        content = ""
                             else:
-                                await output_queue.put({"type": "token", "content": content})
+                                if "</thought>" in content:
+                                    parts = content.split("</thought>", 1)
+                                    if parts[0]:
+                                        await output_queue.put({"type": "status", "node": "consciousness", "message": parts[0]})
+                                    is_thinking = False
+                                    content = parts[1]
+                                else:
+                                    await output_queue.put({"type": "status", "node": "consciousness", "message": content})
+                                    content = ""
                 
                 if kind == "on_chain_end" and event["name"] == "LangGraph":
                     final_state = event["data"]["output"]
@@ -227,9 +242,9 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
                 state = final_state
                 last_msg = state.get("messages", [])[-1]
                 if last_msg and hasattr(last_msg, "content"):
-                    # Strip <thought> tags from the final synthesized response to keep the UI clean
+                    # Final safety clean: remove any residual tags if the stream cut off
                     import re
-                    clean_content = re.sub(r'<thought>.*?</thought>', '', last_msg.content, flags=re.DOTALL).strip()
+                    clean_content = re.sub(r'</?thought>', '', last_msg.content, flags=re.DOTALL).strip()
                     await output_queue.put({"type": "chat", "content": clean_content})
 
             await session_manager.save_session(session_id, state)
@@ -309,11 +324,24 @@ async def websocket_endpoint(
         await websocket.close()
         return
 
-    input_queue = asyncio.Queue()
-    output_queue = asyncio.Queue()
-
-    # Pass user_context to the agent loop to initialize the state
-    loop_task = asyncio.create_task(eva_agent_loop(websocket, session_id, input_queue, output_queue, user_context))
+    # Session Persistence: Check if there's an active loop for this session
+    if session_id in ACTIVE_SESSIONS:
+        print(f"♻️  Reconnecting to existing session: {session_id}")
+        session_data = ACTIVE_SESSIONS[session_id]
+        input_queue = session_data["input_queue"]
+        output_queue = session_data["output_queue"]
+        loop_task = session_data["loop_task"]
+    else:
+        print(f"🆕 Creating new agent loop for session: {session_id}")
+        input_queue = asyncio.Queue()
+        output_queue = asyncio.Queue()
+        loop_task = asyncio.create_task(eva_agent_loop(session_id, input_queue, output_queue, user_context))
+        ACTIVE_SESSIONS[session_id] = {
+            "loop_task": loop_task,
+            "input_queue": input_queue,
+            "output_queue": output_queue,
+            "user_context": user_context
+        }
 
     try:
         async def read_from_client():

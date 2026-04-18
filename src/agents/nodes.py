@@ -7,10 +7,10 @@ from src.core.llm import llm_manager
 from src.memory.graph_memory import graph_memory
 from src.memory.knowledge_memory import knowledge_memory
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+import json
+import re
 
 # --- GLOBAL TOOL REGISTRY ---
-# Maps tool names to their executable functions.
-# Defined at module level to avoid recreation on every node call.
 TOOL_REGISTRY = {
     "upload_document": file_tools.upload_document,
     "list_files_in_folder": file_tools.list_files_in_folder,
@@ -28,10 +28,7 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
     """
     print("🧠 [Planner] Analyzing task and creating plan...")
     
-    # Extract the last user message
     user_input = state["messages"][-1].content if state["messages"] else "No input provided"
-    
-    # Inject relational and semantic context and user role
     relational_context = state.get("context", {}).get("relational_memory", "No specific memory found.")
     semantic_context = state.get("context", {}).get("semantic_memory", "No specific semantic knowledge found.")
     user_role = state.get("user_role", "USER")
@@ -44,7 +41,6 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
         "The user is a standard USER. Be professional, helpful, and maintain a polished AI persona."
     )
     
-    # Inject the current cognitive state summary from the session state
     ctx = state["cognitive_context"]
     cognitive_summary = ctx.to_prompt_summary()
 
@@ -71,7 +67,6 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
         "Return ONLY a numbered list of steps. Be concise and logical."
     )
     
-    # Maintain conversation history for the planner, preserving tool calls
     messages = []
     for msg in state["messages"]:
         if isinstance(msg, AIMessage):
@@ -89,20 +84,17 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
     
     messages.append({"role": "user", "content": f"Task: {user_input}"})
     
-    # Use the reasoning model (Gemini Pro) for planning
     plan_result = await llm_manager.call_llm(
         messages=messages, 
         model_type="reasoning", 
         system_prompt=system_prompt
     )
     
-    # Ensure we have a string for splitting, handle cases where LLM returns a Message object
     if hasattr(plan_result, "content"):
         plan_text = plan_result.content or ""
     else:
         plan_text = plan_result if isinstance(plan_result, str) else str(plan_result)
     
-    # Convert the text list into a Python list
     plan = [step.strip() for step in plan_text.split("\n") if step.strip()]
     
     return {
@@ -124,19 +116,32 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     current_step_desc = plan[step_idx]
     print(f"⚙️ [Executor] Executing step {step_idx + 1}: {current_step_desc}")
     
-    # Inject relational and semantic context and user role for the executor
     relational_context = state.get("context", {}).get("relational_memory", "No specific memory found.")
     semantic_context = state.get("context", {}).get("semantic_memory", "No specific semantic knowledge found.")
     user_role = state.get("user_role", "USER")
-    
+    user_name = state.get("user_name", "User")
+    user_id = state.get("user_id", "Unknown")
+    user_perms = state.get("user_permissions", [])
+    user_prefs = state.get("user_profile", {})
+
+    identity_block = (
+        f"--- USER IDENTITY & PERSONALITY PROFILE ---\n"
+        f"NAME: {user_name}\n"
+        f"UID: {user_id}\n"
+        f"ROLE: {user_role}\n"
+        f"PERMISSIONS: {', '.join(user_perms) if user_perms else 'Standard'}\n"
+        f"PERSONALITY INSTRUCTIONS (Based on user preferences):\n"
+        f"{json.dumps(user_prefs, indent=2)}\n"
+        f"-------------------------------------------\n"
+    )
+
     role_greeting = "Creator" if user_role == "ADMIN" else "User"
-    
-    # Inject the current cognitive state summary from the session state
     cognitive_summary = state["cognitive_context"].to_prompt_summary()
 
     system_prompt = (
         f"You are Eva, a highly advanced cognitive agent. You are interacting with a {user_role}. "
         f"{cognitive_summary}\n\n"
+        f"{identity_block}\n"
         "CRITICAL COMMUNICATION RULE: Regardless of what triggered this cycle (a user message or a system notification), "
         "your FINAL RESPONSE must ALWAYS be addressed to the User/Creator. "
         "If a system notification triggered this, do not 'reply' to the notification; instead, 'inform' the user about it.\n\n"
@@ -163,13 +168,18 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "you MUST start your response with the token '[FINAL_ANSWER]'. This is the only way to signal the system to terminate the process.\n\n"
         f"TREATMENT: Address the user as '{role_greeting}' if appropriate. "
         "Be concise and direct. Deliver the result naturally without mentioning 'steps' or 'execution phases'.\n\n"
-        "CONSCIOUSNESS STREAMING: You must use <thought> tags to express your internal reasoning, "
-        "analysis of tool results, or self-corrections. Everything inside <thought>...</thought> "
-        "will be treated as your internal monologue. Your final answer to the user must be OUTSIDE these tags.\n\n"
-        "LANGUAGE REQUIREMENT: You MUST respond in the user's preferred language (Spanish) or the language they are using."
+        "CONSCIOUSNESS STREAMING: You MUST use <thought> tags for ALL internal reasoning, analysis, or self-talk. "
+        "STRICT RULE: Any text NOT wrapped in <thought>...</thought> is sent directly to the user. "
+        "Leaking internal reasoning, task analysis, or English thoughts into the final response is a CRITICAL FAILURE. \n"
+        "FORBIDDEN PATTERNS: \n"
+        "- DO NOT start with 'The user asked...', 'I need to...', 'I will now...', or 'The result is...'.\n"
+        "- DO NOT describe your internal process (e.g., 'I have updated the memory', 'I am now checking...').\n"
+        "- DO NOT 'think out loud' in the final output. \n"
+        "Your final answer must be a NATURAL conversation in Spanish, as if you were a person, not an AI describing its steps.\n\n"
+        "LANGUAGE REQUIREMENT: You MUST respond in the user's preferred language (Spanish) or the language they are using. "
+        "Internal thoughts may be in English, but the final output MUST be in Spanish."
     )
     
-    # Restore conversational memory: pass the actual history preserving tool call structure
     messages = []
     for msg in state["messages"]:
         if isinstance(msg, AIMessage):
@@ -185,7 +195,6 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         else:
             messages.append({"role": "user", "content": getattr(msg, 'content', str(msg))})
 
-    # Add the current execution context and REALITY ANCHOR as a final instruction
     ctx = state["cognitive_context"]
     reality_anchor = (
         f"--- REALITY ANCHOR (SENSORS) ---\n"
@@ -198,8 +207,6 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     )
     execution_instruction = f"{reality_anchor}\n\nCURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
     
-    # CRITICAL FIX: If the last message was a tool result, force the LLM to synthesize a response
-    # and prevent it from calling the tool again in an infinite loop.
     if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
         execution_instruction = (
             "⚠️ SYSTEM MANDATE: The previous tool call has returned a result.\n"
@@ -213,12 +220,8 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
             "IMPORTANT: You MUST provide a text response. Do not return an empty message or another tool call."
         )
 
-    messages.append({
-        "role": "user", 
-        "content": execution_instruction
-    })
+    messages.append({"role": "user", "content": execution_instruction})
     
-    # Use the interaction model (Gemini Flash) for execution speed
     result = await llm_manager.call_llm(
         messages=messages, 
         model_type="interaction", 
@@ -226,72 +229,72 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         tools=file_tools.get_tools() + knowledge_tools.get_tools() + context_tools.get_tools()
     )
     
-    # --- CRITICAL FIX: GUARANTEE STATE ADVANCE ---
-    # If the LLM returns nothing or an empty string, but we are in a synthesis turn 
-    # (last message was a tool), we MUST provide a fallback response to break the loop.
     is_synthesis_turn = messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
     
     if result is None or (isinstance(result, str) and not result.strip()):
         if is_synthesis_turn:
-            print(f"🚨 [Executor] LLM returned empty result during synthesis! Generating fallback.")
-            result = f"He procesado la información de la herramienta para el paso: {current_step_desc}, pero no pude generar una respuesta detallada. Por favor, verifica los datos."
+            result = f"He procesado la información para el paso: {current_step_desc}, pero no pude generar una respuesta detallada. Por favor, verifica los datos."
         else:
-            # Check if the step implied a tool call that was missed
             tool_keywords = ["listar", "buscar", "ejecutar", "tool", "herramienta", "list", "search", "execute"]
             if any(kw in current_step_desc.lower() for kw in tool_keywords):
-                print(f"🚨 [Executor] Tool-call step detected but LLM returned empty result for: {current_step_desc}")
                 result = f"Error: The agent failed to execute the required tool for the step: {current_step_desc}. Please try again."
             else:
-                print(f"⚠️ [Executor] LLM returned empty result for step: {current_step_desc}")
+                result = "Procesando información..."
 
-    # TRANSLATION LAYER: Convert LiteLLM Message to LangChain AIMessage
     if not isinstance(result, str):
-        content = getattr(result, "content", "")
+        raw_content = getattr(result, "content", "")
         tool_calls = getattr(result, "tool_calls", None)
-        
-        # If it's a synthesis turn and content is empty, force a fallback
-        if is_synthesis_turn and not content:
-            content = f"He procesado la información para el paso: {current_step_desc}."
-            
-        final_message = AIMessage(content=content or "")
-        if tool_calls:
-            final_message.tool_calls = tool_calls
-        result_to_return = final_message
     else:
-        result_to_return = AIMessage(content=result or "Procesando información...")
+        raw_content = result or ""
+        tool_calls = None
 
-    # --- COGNITIVE STATE APPLICATION ---
-    # If the LLM used a context tool, we apply the action to the session's cognitive_context
-    if hasattr(result_to_return, "tool_calls") and result_to_return.tool_calls:
-        # Note: The actual tool execution happens in tool_execution_node, 
-        # but we need to handle the 'action' returned by context_tools here 
-        # because the tool_execution_node only returns the result of the function.
-        # We will handle the state update in the tool_execution_node for better flow.
-        pass
+    # Ensure raw_content is always a string to avoid 'NoneType' errors in re.sub
+    if raw_content is None:
+        raw_content = ""
 
-    # Logic to determine if we should advance or complete
-    is_complete = False
+    # --- CLEANING & EXTRACTION LAYER ---
+    clean_content = re.sub(r'<thought>.*?(?:</thought>|$)', '', raw_content, flags=re.DOTALL).strip()
     
-    # Check for the [FINAL_ANSWER] token to determine completion
+    forbidden_echo_patterns = [
+        r"Executing step \d+:.*",
+        r"Step \d+ completed.*",
+        r"I will now.*",
+        r"The current step is.*",
+        r"I need to.*",
+        r"Synthesizing result.*",
+        r"Plan:.*",
+        r"I should respond.*",
+        r"No tools are needed.*",
+        r"This is a direct statement.*",
+        r"I will use this exact phrasing.*",
+        r"The user asked.*",
+        r"I'm now executing.*"
+    ]
+    for pattern in forbidden_echo_patterns:
+        clean_content = re.sub(pattern, '', clean_content, flags=re.IGNORECASE | re.MULTILINE).strip()
+
+    if is_synthesis_turn and not clean_content:
+        clean_content = f"He procesado la información para el paso: {current_step_desc}."
+
+    final_message = AIMessage(content=clean_content or "Procesando información...")
+    if tool_calls:
+        final_message.tool_calls = tool_calls
+    result_to_return = final_message
+
+    is_complete = False
     content = result_to_return.content or ""
     if "[FINAL_ANSWER]" in content:
         is_complete = True
-        # Clean the token from the final output so the user doesn't see it
         result_to_return.content = content.replace("[FINAL_ANSWER]", "").strip()
     elif not hasattr(result_to_return, "tool_calls") or not result_to_return.tool_calls:
-        # Fallback: If it's the last step of the plan, it's complete
         if step_idx >= len(plan) - 1:
             is_complete = True
     
-    # CRITICAL FIX: To break the loop, if is_complete is True, we MUST move 
-    # current_step to len(plan) so reflection_node acknowledges the end.
     if is_complete:
         next_step = len(plan)
     elif hasattr(result_to_return, "tool_calls") and result_to_return.tool_calls:
-        # Stay on the same step to synthesize the tool result
         next_step = step_idx
     else:
-        # Normal advance to the next step
         next_step = step_idx + 1
 
     return {
@@ -307,9 +310,6 @@ async def reflection_node(state: AgentState) -> Dict[str, Any]:
     respond to the user or continue with the plan.
     """
     print("🧐 [Reflection] Validating result...")
-    
-    # 1. PRIORITY: Respect the executor's decision.
-    # If the executor already marked the task as complete, we MUST terminate.
     if state.get("is_complete") is True:
         print("✅ [Reflection] Executor marked task as complete. Terminating.")
         return {"is_complete": True}
@@ -319,20 +319,16 @@ async def reflection_node(state: AgentState) -> Dict[str, Any]:
         return {"is_complete": False}
 
     last_message = messages[-1]
-    
-    # 2. Handle Tool results: Must return to executor for synthesis.
     if isinstance(last_message, ToolMessage):
         print("🛠️ [Reflection] Tool result detected. Returning to Executor to synthesize response.")
         return {"is_complete": False}
 
-    # 3. Fallback: Check if all plan steps are exhausted.
     plan = state.get("plan")
     step_idx = state.get("current_step", 0)
     if plan and step_idx >= len(plan):
         print("✅ [Reflection] All plan steps exhausted. Terminating.")
         return {"is_complete": True}
     
-    # Otherwise, continue the cycle.
     return {"is_complete": False}
 
 async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
@@ -345,33 +341,25 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     user_name = state.get("user_name", "User")
     user_id = state.get("user_id", None)
     
-    # 1. Update Cognitive Context with real-time data (The Pulse)
     import datetime
     import pytz
-    
-    # Force timezone to America/Argentina/Buenos_Aires to avoid UTC offset issues
     tz = pytz.timezone('America/Argentina/Buenos_Aires')
     now = datetime.datetime.now(tz)
     
-    # Use the session-specific cognitive context from the state
     ctx = state["cognitive_context"]
     ctx.update("system", "current_time", f"{now.strftime('%H:%M:%S')} (Hora Local ART - UTC-3)")
     ctx.update("system", "current_date", now.strftime("%Y-%m-%d"))
     
-    # 2. Relational retrieval (Neo4j)
-    # OPTIMIZATION: Only perform relational retrieval if the input suggests a need for structured data.
-    # This avoids expensive LLM calls for simple greetings or trivial interactions.
     relational_context = "No specific relational memory needed for this interaction."
+    is_trivial = len(user_input.split()) <= 3 and not any(char.isupper() for char in user_input if char.isalpha())
     
-    # ACTIVE GRAPH MEMORY: We now query Neo4j on every single turn.
-    # This ensures that relational context is always available to the agent,
-    # allowing for real-time personalization and memory-driven responses.
-    print("🔗 [Memory] Activating Relational Memory Pulse...")
-    relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name, user_id=user_id)
+    if is_trivial and state.get("context", {}).get("relational_memory"):
+        print("⚡ [Memory] Trivial input detected. Reusing cached relational context.")
+        relational_context = state["context"]["relational_memory"]
+    else:
+        print("🔗 [Memory] Activating Relational Memory Pulse...")
+        relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name, user_id=user_id)
     
-    # 3. PROACTIVE SEMANTIC RETRIEVAL
-    # OPTIMIZATION: Proactive RAG is now DISABLED. 
-    # The agent will use the 'search_knowledge' tool if it decides it needs semantic information.
     print("⚡ [Memory] Proactive RAG disabled. Agent will use tools if needed.")
     semantic_context = "No proactive semantic context retrieved. Use 'search_knowledge' tool if needed."
     
@@ -388,7 +376,6 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     Includes a Permission Middleware to enforce RBAC.
     """
     print("🛠️ [Tools] Executing requested tools...")
-    
     messages = state.get("messages", [])
     if not messages:
         return {}
@@ -397,8 +384,6 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
         return {}
 
-    # --- PERMISSION MIDDLEWARE ---
-    # Define security levels for tools
     PUBLIC_TOOLS = ["search_knowledge", "list_files_in_folder", "query_cognitive_context"]
     OPERATIONAL_TOOLS = ["upload_document", "create_document"]
     CRITICAL_TOOLS = ["delete_document", "update_cognitive_context", "add_cognitive_note"]
@@ -427,7 +412,6 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
         print(f"📦 [ARGS] {args}")
         
         try:
-            # 1. Permission Check
             if tool_name in CRITICAL_TOOLS and user_role != "ADMIN":
                 result = {"success": False, "error": f"Security Error: Tool '{tool_name}' requires ADMIN privileges."}
                 print(f"🚨 [SECURITY] Blocked critical tool {tool_name} for user {user_role}")
@@ -435,22 +419,19 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
                 result = {"success": False, "error": f"Security Error: You do not have 'can_write' permission to use '{tool_name}'."}
                 print(f"🚨 [SECURITY] Blocked operational tool {tool_name} for user without can_write")
             else:
-                # 2. Execute tool from registry
                 tool_func = TOOL_REGISTRY.get(tool_name)
                 if not tool_func:
                     result = {"success": False, "error": f"Tool {tool_name} not found in registry."}
                 else:
                     result = await tool_func(**args)
                 
-                # 2. Handle State-Dependent Side Effects (Cognitive Context)
-                # Since tools are pure, the node applies the changes to the AgentState
                 if tool_name == "update_cognitive_context" and result.get("success"):
                     state["cognitive_context"].update(result["category"], result["key"], result["value"])
                 elif tool_name == "add_cognitive_note" and result.get("success"):
                     state["cognitive_context"].add_note(result["note"])
                 elif tool_name == "query_cognitive_context" and result.get("success") and result.get("action") == "query":
                     ctx = state["cognitive_context"]
-                    result["data"] = ctx.get(result["category"], result.get("key"))
+                    result["data"] = ctx.get(result["category"], result["key"])
             
             print(f"✅ [RESULT] {tool_name} returned: {result}")
             tool_responses.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
@@ -465,11 +446,8 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
 async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     """
     Extracts new entities and relationships from the conversation and saves them to Neo4j.
-    Optimized to run as a background task to avoid blocking the user response.
-    Multi-tenant aware: Uses user_id for data isolation.
     """
     print("💾 [Memory] Scheduling background knowledge extraction...")
-    
     if len(state["messages"]) < 2:
         return {}
         
@@ -479,7 +457,6 @@ async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     user_id = state.get("user_id", None)
     text_to_analyze = f"User ({user_name}): {last_user_msg}\nEva: {last_ai_msg}"
 
-    # We create a background task to avoid blocking the main response flow
     async def background_extract():
         try:
             executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze, user_id=user_id)

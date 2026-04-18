@@ -11,7 +11,7 @@ class EmbeddingManager:
     Migrated from google-generativeai to google-genai for Python 3.14 compatibility.
     """
     
-    def __init__(self, model: str = "text-embedding-004"):
+    def __init__(self, model: str = "gemini-embedding-001"):
         self.model = model
         # Configure the Client with the API Key from environment
         api_key = os.getenv("GOOGLE_API_KEY")
