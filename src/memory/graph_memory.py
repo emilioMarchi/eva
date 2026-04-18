@@ -77,9 +77,11 @@ class GraphMemory:
             f"Always start from the Persona node. \n"
             "ONTOLOGY MANDATE:\n"
             "- Nodes: Persona, Concepto, Preferencia, Tarea.\n"
-            "- Relationships: PREFIERE, CONOCE, RELACIONADO_CON, ASIGNADO_A.\n\n"
+            "- Relationships: PREFIERE, CONOCE, RELACIONADO_CON, ASIGNADO_A.\n"
+            "- Properties: Use 'name' for the name of concepts/tasks and 'uid' for the user identifier.\n\n"
             "CRITICAL: Always filter by user_id property when matching Persona nodes. "
             "Example: MATCH (p:Persona {uid: $user_id}) return p.\n\n"
+            "STRICTLY FORBIDDEN: Do NOT use the property 'nombre'. Use 'name' instead.\n"
             "Return ONLY the Cypher query. "
             "STRICTLY FORBIDDEN: Do not return comments (e.g., starting with //) or explanations "
             "about why a query cannot be generated. If no query can be generated, return an empty string."
@@ -111,7 +113,8 @@ class GraphMemory:
         driver = await db_manager.get_neo4j_driver()
         async with driver.session() as session:
             try:
-                result = await session.run(cypher_query)
+                # Pass user_id as a parameter to Neo4j to satisfy $user_id placeholders
+                result = await session.run(cypher_query, user_id=user_id)
                 records = await result.data()
                 return str(records) if records else "No specific relational context found."
             except Exception as e:

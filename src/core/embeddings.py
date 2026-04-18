@@ -1,38 +1,41 @@
 import os
 from typing import List
-import google.generativeai as genai
+from google import genai
 from dotenv import load_dotenv
 
 load_dotenv()
 
 class EmbeddingManager:
     """
-    Manager for generating vector embeddings using Google Generative AI directly.
-    Bypasses LiteLLM for embeddings to avoid API versioning issues (404 errors).
+    Manager for generating vector embeddings using the modern Google GenAI SDK.
+    Migrated from google-generativeai to google-genai for Python 3.14 compatibility.
     """
     
-    def __init__(self, model: str = "models/gemini-embedding-2-preview"):
+    def __init__(self, model: str = "text-embedding-004"):
         self.model = model
-        # Configure the SDK with the API Key from environment
+        # Configure the Client with the API Key from environment
         api_key = os.getenv("GOOGLE_API_KEY")
         if not api_key:
             raise EnvironmentError("Missing GOOGLE_API_KEY in .env file")
-        genai.configure(api_key=api_key)
+        
+        self.client = genai.Client(api_key=api_key)
 
     async def generate_embedding(self, text: str) -> List[float]:
         """
-        Generates a vector embedding for the given text using the Google AI SDK.
+        Generates a vector embedding for the given text using the new Google GenAI SDK.
         """
         try:
-            # The SDK call is synchronous, so we wrap it if necessary or just call it.
-            # For MVP, a direct call is fine as embedding is fast.
-            result = genai.embed_content(
+            # Use the new client.models.embed_content syntax
+            result = self.client.models.embed_content(
                 model=self.model,
-                content=text,
-                task_type="retrieval_document",
-                output_dimensionality=1024
+                contents=text,
+                config={
+                    "task_type": "RETRIEVAL_DOCUMENT",
+                    "output_dimensionality": 1024
+                }
             )
-            return result['embedding']
+            # The new SDK returns a response object where embeddings are in a list
+            return result.embeddings[0].values
         except Exception as e:
             print(f"❌ Embedding Error: {str(e)}")
             raise e

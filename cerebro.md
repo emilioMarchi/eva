@@ -1,68 +1,60 @@
-# 🧠 Cerebro de Eva: Documentación de Arquitectura Cognitiva
+# 🧠 Cerebro de Eva: Sistema Operativo Cognitivo (EvaOS)
 
-Este documento describe la arquitectura interna, los flujos de datos y la lógica de razonamiento del Agente Cognitivo Eva.
+Este documento describe la arquitectura evolucionada, los flujos de seguridad y la lógica de "Capa Matriz" de Eva.
 
-## 🌟 1. Identidad y Propósito
-Eva es un agente autónomo diseñado bajo el paradigma de **Presencia Activa**. No es un simple chatbot, sino un sistema cíclico de razonamiento capaz de gestionar su propio conocimiento, interactuar con el sistema de archivos local y mantener una autoconciencia operativa.
+## 🌟 1. Identidad y Propósito: EvaOS
+Eva ha evolucionado de un agente autónomo a un **Sistema Operativo Cognitivo (EvaOS)**. En esta arquitectura, el agente no es un programa externo, sino la **Inteligencia del Kernel** que gestiona procesos, memoria (Trinidad) y periféricos (Watchers/Filesystem) de forma proactiva.
 
 ---
 
-## 🧠 2. Arquitectura de Memoria y Conciencia
+## 🧠 2. Arquitectura de Memoria y Conciencia (Multi-tenant)
 
-Eva utiliza una arquitectura híbrida que combina persistencia a largo plazo con una memoria de trabajo dinámica.
-
-### 2.1 La Trinidad de Memoria (Persistencia)
+### 2.1 La Trinidad de Memoria con Blindaje Zero Trust
 1. **Memoria Relacional (Neo4j):** 
-   - **Función:** Almacena la ontología del usuario, preferencias y relaciones complejas.
-   - **Uso:** Personalización profunda y razonamiento basado en grafos.
+   - **Aislamiento:** Implementación de **Zero Trust**. Cada consulta (lectura/escritura) es interceptada por un firewall de código que inyecta forzosamente el `uid` del usuario.
+   - **Uso:** Construcción de un grafo personal privado que se ancla a un núcleo de conocimiento público de Eva.
 2. **Memoria Semántica (Pinecone):** 
-   - **Función:** Almacena vectores de conocimiento extraídos de documentos.
-   - **RAG de Alta Fidelidad:** Implementa búsqueda multi-documento y expansión de fragmentos, asegurando que la información no sea filtrada agresivamente y se mantenga la densidad de datos.
+   - **RAG de Alta Fidelidad:** Búsqueda vectorial con umbrales dinámicos.
+   - **Privacidad:** (Próxima fase) Implementación de Namespaces por usuario para aislamiento total de documentos.
 3. **Memoria Documental (Firestore):** 
-   - **Función:** Almacena el contenido bruto de los archivos, el historial de chat y la trazabilidad del estado de ingesta.
+   - **Persistencia de Sesión:** El `AgentState` se serializa y recupera desde Firestore, permitiendo que Eva mantenga su "hilo de pensamiento" entre reconexiones remotas.
 
 ### 2.2 El Núcleo de Conciencia (`CognitiveContext`)
-Es la "memoria de trabajo" de Eva, un espacio de estado interno que le permite tener autoconciencia operativa:
-- **Pulso de Conciencia:** Sincronización en tiempo real de fecha, hora y estado al inicio de cada turno.
-- **Metacognición:** Capacidad de anotar reflexiones internas sobre su propio razonamiento.
-- **Telemetría:** Rastreo de errores, niveles de confianza y metas activas.
-- **Autogestión:** Herramientas (`context_tools`) que permiten al agente actualizar su propio estado mental.
+Es la memoria de trabajo asíncrona de Eva:
+- **Matriz de Personalidad:** Rasgos dinámicos (Technicality, Empathy, etc.) configurables por el ADMIN que moldean el comportamiento del modelo.
+- **Corriente de Conciencia:** Streaming en tiempo real de los pensamientos internos (`<thought>`) hacia el cliente.
+- **Reality Anchor:** Anclaje sensorial de fecha y hora local (ART) para eliminar alucinaciones temporales.
 
 ---
 
-## ⚙️ 3. Flujo de Razonamiento (LangGraph)
+## ⚙️ 3. Infraestructura Distribuida (Fase 5)
 
-El ciclo de pensamiento de Eva sigue un grafo cíclico de estados:
-
-1. **Context Retrieval (Pulso de Conciencia):**
-   - Actualiza la hora y fecha actual.
-   - Recupera contexto relacional (Neo4j).
-   - **RAG Proactivo:** Realiza una búsqueda semántica automática basada en la consulta para inyectar conocimiento antes de que el agente decida buscar.
-2. **Planner (Planificador):**
-   - Analiza la entrada y el contexto cognitivo.
-   - Crea un plan paso a paso.
-   - Actualiza la meta actual en el `CognitiveContext`.
-3. **Executor (Ejecutor):**
-   - Ejecuta los pasos del plan utilizando herramientas.
-   - Si la respuesta es sustancial, puede marcar la tarea como completada anticipadamente para evitar redundancias.
-4. **Reflection (Reflexión):**
-   - Valida si el resultado es satisfactorio o si se requiere volver al ejecutor para sintetizar la respuesta final.
-5. **Memory Extraction:**
-   - Extrae nuevas entidades y relaciones de la conversación para alimentar el grafo de Neo4j.
+Eva opera bajo un modelo **Cliente-Servidor** robusto:
+- **Servidor (FastAPI + WebSockets):** Orquestador central que gestiona el Grafo de LangGraph y la seguridad JWT.
+- **Auth Gate:** Puerta de entrada con "Llave Maestra" para el Administrador y login tradicional para usuarios.
+- **Proxy de Archivos:** El servidor puede solicitar al cliente local que busque y suba archivos mediante **Fuzzy Matching** (búsqueda difusa).
+- **Percepción Proactiva:** Monitoreo del sistema de archivos local (`watchdog`) que inyecta notificaciones de sistema directamente en el flujo de pensamiento de Eva.
 
 ---
 
-## 📂 4. Gestión de Activos Cognitivos (DAM)
+## 🚀 4. Auditoría de Producción y Roadmap
 
-Eva puede gestionar archivos locales y transformarlos en conocimiento:
-- **Ingesta Paralela:** Utiliza hilos (`threading`) para procesar documentos en segundo plano sin bloquear la interacción con el usuario.
-- **Análisis Unificado:** Realiza una sola llamada al LLM para generar resúmenes, palabras clave y fragmentos enriquecidos.
-- **Trazabilidad:** Cada documento tiene un estado de ingesta (`processing` $\rightarrow$ `vectorizing` $\rightarrow$ `completed`) visible para el agente.
+### Estado Actual: 🟢 ESTABLE (Beta Privada)
+- **Kernel:** Estable con razonamiento multi-modelo (Pro/Flash/Gemma 4).
+- **Seguridad:** Blindada (Zero Trust + RBAC).
+- **Latencia:** Optimizada mediante extracción de memoria en segundo plano.
+
+### Pendientes Críticos para Producción (SaaS):
+1. **Aislamiento Semántico:** Namespaces en Pinecone para documentos privados.
+2. **Observabilidad:** Registro de logs industriales para depuración de fallos de herramientas.
+3. **Rate Limiting:** Control de cuotas de tokens por usuario.
+4. **Cifrado:** Migración de WebSockets (`ws://`) a `wss://` con certificados SSL.
 
 ---
 
-## 🛠️ 5. Stack Técnico
-- **Orquestación:** LangGraph + Python Asyncio.
-- **LLMs:** Gemini 2.5 Pro (Razonamiento) y Gemini 2.5 Flash (Interacción) vía LiteLLM.
-- **Bases de Datos:** Neo4j AuraDB, Pinecone Serverless, Firebase Firestore.
-- **Embeddings:** Google Generative AI Embeddings.
+## 🛠️ 5. Stack Técnico Modernizado (2026)
+- **Orquestación:** LangGraph + Python 3.14 (Compatibility Shim).
+- **LLMs:** Gemini 2.5 Pro (Arquitecto) y Gemini 2.5 Flash (Operador) vía LiteLLM.
+- **SDK:** Google GenAI (SDK Moderno) para Embeddings.
+- **Seguridad:** Bcrypt, PyJWT, Firestore RBAC.
+- **Visualización:** (Fase 6) 3D-Force-Graph para el Córtex Visual.

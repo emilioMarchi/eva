@@ -1,13 +1,10 @@
 import os
 import jwt
 import datetime
+import bcrypt
 from typing import Dict, Any, Optional
-from passlib.context import CryptContext
 from pydantic import BaseModel, Field
 from src.core.database import db_manager
-
-# Password hashing configuration
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 class UserContext(BaseModel):
     """
@@ -30,12 +27,17 @@ class AuthManager:
         self.token_expiry_hours = 24
 
     def hash_password(self, password: str) -> str:
-        """Creates a secure bcrypt hash of a password."""
-        return pwd_context.hash(password)
+        """Creates a secure bcrypt hash of a password using the bcrypt library directly."""
+        salt = bcrypt.gensalt()
+        hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
+        return hashed.decode('utf-8')
 
     def verify_password(self, plain_password: str, hashed_password: str) -> bool:
-        """Verifies a plain password against a stored hash."""
-        return pwd_context.verify(plain_password, hashed_password)
+        """Verifies a plain password against a stored hash using the bcrypt library."""
+        try:
+            return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+        except Exception:
+            return False
 
     def create_access_token(self, user_context: UserContext) -> str:
         """Generates a signed JWT token for the user."""
@@ -75,37 +77,70 @@ class AuthManager:
             print(f"❌ Error fetching user profile: {str(e)}")
         return None
 
-    async def authenticate_user(self, email: str, password: str) -> Optional[UserContext]:
+    async def authenticate_session(self, input_text: str, password: Optional[str] = None) -> Optional[UserContext]:
         """
-        Validates user credentials and returns the UserContext if successful.
+        Hybrid Authentication Logic:
+        1. Check if input_text is the EVA_ADMIN_SECRET (Admin Magic Word).
+        2. If not, treat input_text as a username/email and verify with password.
         """
+        # 1. Check for Admin Magic Word (Master Key)
+        admin_secret = os.getenv("EVA_ADMIN_SECRET")
+        if admin_secret and input_text == admin_secret:
+            print("🔑 Admin Master Key recognized. Fetching admin profile...")
+            # Instead of hardcoded context, fetch the actual admin profile from Firestore
+            admin_profile = await self.get_user_profile("emilio")
+            if admin_profile:
+                return UserContext(**admin_profile)
+            
+            # Fallback if Firestore doc is missing
+            return UserContext(
+                uid="admin_root",
+                name="Emilio",
+                role="ADMIN",
+                permissions=["can_read", "can_write", "can_manage_system"],
+                preferences={"technicality": 0.9, "detail_level": "maximum"},
+                context="System Administrator / Creator"
+            )
+
+        # 2. Standard User Authentication
+        if not password:
+            return None # Password required for non-admin login
+
         try:
             db = await db_manager.get_firestore_db()
-            # Find user by email
-            users_ref = db.collection("users")
-            query = users_ref.where("email", "==", email).limit(1).stream()
+            # We search for the user by username (doc ID) or email
+            user_doc_ref = db.collection("users").document(input_text)
+            doc = user_doc_ref.get()
             
-            user_doc = None
-            async for doc in query:
-                user_doc = doc.to_dict()
-                uid = doc.id
-                break
+            if not doc.exists:
+                # Try searching by email if username lookup failed
+                users_ref = db.collection("users")
+                query = users_ref.where("email", "==", input_text).limit(1).stream()
+                
+                # Fix: .stream() returns a synchronous generator in this version of the SDK
+                docs = list(query)
+                if docs:
+                    doc = docs[0]
+                else:
+                    doc = None
+                
+                if not doc or not doc.exists:
+                    return None
             
-            if not user_doc:
+            user_data = doc.to_dict()
+            uid = doc.id
+            
+            # Verify password hash
+            if not self.verify_password(password, user_data.get("password_hash", "")):
                 return None
             
-            # Verify password
-            if not self.verify_password(password, user_doc.get("password_hash", "")):
-                return None
-            
-            # Construct UserContext
             return UserContext(
                 uid=uid,
-                name=user_doc.get("name", "Unknown"),
-                role=user_doc.get("role", "USER"),
-                permissions=user_doc.get("permissions", []),
-                preferences=user_doc.get("preferences", {}),
-                context=user_doc.get("context", "")
+                name=user_data.get("name", "Unknown"),
+                role=user_data.get("role", "USER"),
+                permissions=user_data.get("permissions", []),
+                preferences=user_data.get("preferences", {}),
+                context=user_data.get("context", "")
             )
         except Exception as e:
             print(f"❌ Authentication error: {str(e)}")
@@ -113,16 +148,3 @@ class AuthManager:
 
 # Global instance
 auth_manager = AuthManager()
-</write_to_file>
-<task_progress>
-- [ ] Tarea 1: Matriz de Personalidad Dinámica
-    - [x] Definir estructura de `PersonalityMatrix` en `CognitiveContext`
-    - [ ] Implementar carga desde Firestore (`system_config`)
-    - [ ] Integrar rasgos en el `SYSTEM_MATRIX` del LLM
-- [ ] Tarea 2: Guardián de Herramientas (Permission Middleware)
-- [ ] Tarea 3: Aislamiento de Memoria Relacional (Neo4j/Pinecone)
-- [ ] Tarea 4: Perfil de Usuario y Handshake JWT
-    - [x] Instalar dependencias de seguridad
-    - [x] Crear `src/core/auth.py` (Corregido)
-    - [ ] Modificar `src/server.py` para requerir JWT
-</task_progress>

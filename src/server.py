@@ -1,3 +1,7 @@
+import warnings
+# Suprime avisos de Pydantic V1/3.14 para evitar bloqueos en el inicio
+warnings.filterwarnings('ignore', category=UserWarning, module='pydantic')
+
 import asyncio
 import json
 import os
@@ -238,18 +242,72 @@ async def eva_agent_loop(websocket: WebSocket, session_id: str, input_queue: asy
 @app.websocket("/ws/eva")
 async def websocket_endpoint(
     websocket: WebSocket, 
-    session_id: str = Query(..., description="Unique ID for the user session"),
-    token: str = Query(..., description="JWT Access Token")
+    session_id: str = Query(..., description="Unique ID for the user session")
 ):
-    # 1. Security Handshake: Validate JWT
-    user_context = await auth_manager.decode_token(token)
-    if not user_context:
-        await websocket.close(code=1008) # Policy Violation
-        print(f"❌ Connection rejected: Invalid or expired token for session {session_id}")
+    await websocket.accept()
+    print(f"🔌 WebSocket connection established. Session: {session_id}")
+
+    # --- AUTH GATE ---
+    authenticated = False
+    user_context = None
+
+    try:
+        while not authenticated:
+            # 1. Request authentication from client
+            await websocket.send_json({
+                "type": "auth_request", 
+                "message": "Identifícate para entrar al Cerebro."
+            })
+            
+            # 2. Wait for login attempt
+            data = await websocket.receive_text()
+            try:
+                msg = json.loads(data)
+                if msg.get("type") == "auth_login":
+                    input_text = msg.get("identifier", "")
+                    password = msg.get("password", None)
+                    
+                    # Validate using AuthManager (Hybrid Logic)
+                    user_context = await auth_manager.authenticate_session(input_text, password)
+                    
+                    if user_context:
+                        authenticated = True
+                        await websocket.send_json({
+                            "type": "auth_success", 
+                            "user": user_context.name, 
+                            "role": user_context.role
+                        })
+                        print(f"✅ User authenticated: {user_context.name} ({user_context.role})")
+                    else:
+                        await websocket.send_json({
+                            "type": "auth_error", 
+                            "message": "Credenciales inválidas. Intenta de nuevo."
+                        })
+                else:
+                    await websocket.send_json({
+                        "type": "auth_error", 
+                        "message": "Formato de login incorrecto."
+                    })
+            except json.JSONDecodeError:
+                await websocket.send_json({
+                    "type": "auth_error", 
+                    "message": "Error de formato en el login."
+                })
+
+    except WebSocketDisconnect:
+        print(f"🔌 Connection lost during authentication. Session: {session_id}")
+        return
+    except Exception as e:
+        print(f"❌ Auth Gate Error: {str(e)}")
+        await websocket.close()
         return
 
-    await websocket.accept()
-    print(f"🔌 Secure WebSocket connection established. User: {user_context.name} ({user_context.role}) | Session: {session_id}")
+    # --- START AGENT LOOP ---
+    # CRITICAL: Ensure we only start the agent loop AFTER successful authentication
+    if not authenticated or user_context is None:
+        print(f"🚨 [SECURITY] Attempt to start agent loop without valid authentication for session {session_id}")
+        await websocket.close()
+        return
 
     input_queue = asyncio.Queue()
     output_queue = asyncio.Queue()

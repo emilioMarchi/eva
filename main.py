@@ -51,19 +51,21 @@ class EvaClient:
     Remote Client for the Eva Cognitive Server.
     Handles WebSocket communication, event streaming, and user interaction.
     """
-    def __init__(self, server_url="ws://localhost:8000/ws/eva", session_id=None):
+    def __init__(self, server_url="ws://127.0.0.1:8000/ws/eva", session_id=None):
         # Authorized directory for file access (Security Boundary)
         self.authorized_dir = os.getcwd() 
         self.server_url = server_url
         self.session_id = session_id or f"session_{uuid.uuid4().hex[:8]}"
         self.websocket = None
         self.is_running = True
+        self.authenticated = False
 
     async def connect(self):
-        """Establishes connection to the Eva Server."""
+        """Establishes connection to the Eva Server with extended timeout."""
         url = f"{self.server_url}?session_id={self.session_id}"
         try:
-            self.websocket = await websockets.connect(url)
+            # Increase open_timeout to 20 seconds to avoid handshake timeouts on slow starts
+            self.websocket = await websockets.connect(url, open_timeout=20)
             print(f"{Fore.CYAN}🔌 Connected to Eva Server | Session: {self.session_id}")
             print(f"{Fore.GREEN}🚀 Eva is online. Type 'exit' to quit.\n")
         except Exception as e:
@@ -104,6 +106,23 @@ class EvaClient:
                         await self.handle_find_file(pattern, dest_folder)
                     else:
                         print(f"\n{Fore.BLUE}🛠️ Server Request: {action}")
+
+                elif msg_type == "auth_request":
+                    # Trigger the login flow
+                    message = data.get("message", "Identification required.")
+                    print(f"\n{Fore.YELLOW}🔐 {message}")
+                    await self.handle_auth_gate()
+
+                elif msg_type == "auth_success":
+                    user = data.get("user", "User")
+                    role = data.get("role", "USER")
+                    self.authenticated = True
+                    print(f"\n{Fore.GREEN}✅ Authentication successful! Welcome, {user} ({role})")
+                    print(f"{Fore.GREEN}🚀 Eva's brain is now active. Type 'exit' to quit.\n")
+
+                elif msg_type == "auth_error":
+                    error_msg = data.get("message", "Authentication failed.")
+                    print(f"\n{Fore.RED}❌ {error_msg}")
 
         except websockets.exceptions.ConnectionClosed:
             print(f"\n{Fore.RED}🔌 Connection lost. Server closed the connection.")
@@ -186,9 +205,57 @@ class EvaClient:
                 "content": f"An error occurred while trying to find and upload the file: {str(e)}"
             }))
 
+    async def handle_auth_gate(self):
+        """
+        Handles the interactive login process required by the server.
+        Now strictly reactive: only asks for password if the server explicitly fails the first attempt.
+        """
+        try:
+            # 1. Request Identifier/Key
+            identifier = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: input(f"{Fore.CYAN}🔑 Access Key or Username: ")
+            )
+            
+            if not identifier:
+                print(f"{Fore.RED}❌ Identifier cannot be empty.")
+                return
+
+            # Try first attempt (Master Key or Username)
+            await self.websocket.send(json.dumps({
+                "type": "auth_login",
+                "identifier": identifier,
+                "password": None
+            }))
+            
+            # We wait for the receive_messages loop to process the response.
+            # We use a small timeout to see if we got authenticated via Master Key.
+            await asyncio.sleep(0.8)
+            
+            if not self.authenticated:
+                # If we are still not authenticated, the server either:
+                # a) Rejected the key (auth_error)
+                # b) Needs a password for this user
+                # We only ask for password if the user didn't just get an 'auth_success'
+                import getpass
+                password = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: getpass.getpass(f"{Fore.CYAN}Password for {identifier}: ")
+                )
+                await self.websocket.send(json.dumps({
+                    "type": "auth_login",
+                    "identifier": identifier,
+                    "password": password
+                }))
+        except Exception as e:
+            print(f"{Fore.RED}❌ Login flow error: {str(e)}")
+
     async def send_messages(self):
         """Handles user input and sends it to the server."""
         while self.is_running:
+            if not self.authenticated:
+                # Wait for the auth gate to be passed
+                await asyncio.sleep(0.5)
+                continue
+
             try:
                 # Use run_in_executor to prevent input() from blocking the event loop
                 user_input = await asyncio.get_event_loop().run_in_executor(
@@ -232,12 +299,13 @@ class EvaClient:
         self.loop = asyncio.get_running_loop()
         await self.connect()
         
-        # Setup File Watcher
-        event_handler = EvaFileWatcher(self, self.authorized_dir)
-        observer = Observer()
-        observer.schedule(event_handler, self.authorized_dir, recursive=True)
-        observer.start()
-        print(f"{Fore.CYAN}👀 LocalWatcher active in: {self.authorized_dir}")
+        # LocalWatcher disabled to avoid notification noise and redundant triggers
+        # To reactivate, uncomment the following lines:
+        # event_handler = EvaFileWatcher(self, self.authorized_dir)
+        # observer = Observer()
+        # observer.schedule(event_handler, self.authorized_dir, recursive=True)
+        # observer.start()
+        # print(f"{Fore.CYAN}👀 LocalWatcher active in: {self.authorized_dir}")
 
         try:
             # Run receiver and sender concurrently
@@ -246,8 +314,9 @@ class EvaClient:
                 self.send_messages()
             )
         finally:
-            observer.stop()
-            observer.join()
+            # observer.stop()
+            # observer.join()
+            pass
 
 if __name__ == "__main__":
     client = EvaClient()
