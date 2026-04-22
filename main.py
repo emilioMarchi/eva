@@ -51,7 +51,7 @@ class EvaClient:
     Remote Client for the Eva Cognitive Server.
     Handles WebSocket communication, event streaming, and user interaction.
     """
-    def __init__(self, server_url="ws://127.0.0.1:8000/ws/eva", session_id=None):
+    def __init__(self, server_url="ws://127.0.0.1:8000/ws/eva", session_id=None, debug_mode=False):
         # Authorized directory for file access (Security Boundary)
         self.authorized_dir = os.getcwd() 
         self.server_url = server_url
@@ -59,6 +59,7 @@ class EvaClient:
         self.websocket = None
         self.is_running = True
         self.authenticated = False
+        self.debug_mode = debug_mode
 
     async def connect(self):
         """Establishes connection to the Eva Server with extended timeout."""
@@ -66,8 +67,9 @@ class EvaClient:
         try:
             # Increase open_timeout to 20 seconds to avoid handshake timeouts on slow starts
             self.websocket = await websockets.connect(url, open_timeout=20)
-            print(f"{Fore.CYAN}🔌 Connected to Eva Server | Session: {self.session_id}")
-            print(f"{Fore.GREEN}🚀 Eva is online. Type 'exit' to quit.\n")
+            mode_msg = "DEBUG MODE" if self.debug_mode else "Standard"
+            print(f"{Fore.CYAN}🔌 Connected to Eva Server | Session: {self.session_id} | Mode: {mode_msg}")
+            print(f"{Fore.GREEN}🚀 Eva is online. Type 'exit' to quit (or '/debug' to toggle).\n")
         except Exception as e:
             print(f"{Fore.RED}❌ Connection failed: {str(e)}")
             sys.exit(1)
@@ -86,12 +88,14 @@ class EvaClient:
                     # The Narrator: Node transitions
                     node = data.get("node", "system")
                     text = data.get("message", "")
-                    print(f"\n{Fore.YELLOW}🧐 [{node}] {text}")
+                    if self.debug_mode:
+                        print(f"\n{Fore.YELLOW}🧐 [{node}] {text}")
 
                 elif msg_type == "token":
                     # Token Streaming: Print word by word
                     content = data.get("content", "")
-                    print(content, end="", flush=True)
+                    if self.debug_mode:
+                        print(content, end="", flush=True)
 
                 elif msg_type == "chat":
                     # Final synthesized response
@@ -105,7 +109,8 @@ class EvaClient:
                         dest_folder = data.get("destination_folder", "uploads")
                         await self.handle_find_file(pattern, dest_folder)
                     else:
-                        print(f"\n{Fore.BLUE}🛠️ Server Request: {action}")
+                        if self.debug_mode:
+                            print(f"\n{Fore.BLUE}🛠️ Server Request: {action}")
 
                 elif msg_type == "auth_request":
                     # Trigger the login flow
@@ -258,14 +263,21 @@ class EvaClient:
 
             try:
                 # Use run_in_executor to prevent input() from blocking the event loop
+                prompt = f"{Fore.WHITE}[DEBUG] 👤 You: " if self.debug_mode else f"{Fore.WHITE}👤 You: "
                 user_input = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: input(f"{Fore.WHITE}👤 You: ")
+                    None, lambda: input(prompt)
                 )
 
                 if user_input.lower() in ["exit", "quit"]:
                     await self.websocket.close()
                     self.is_running = False
                     break
+
+                if user_input.strip().lower() == "/debug":
+                    self.debug_mode = not self.debug_mode
+                    status = "ON" if self.debug_mode else "OFF"
+                    print(f"{Fore.CYAN}🛠️ Debug mode toggled {status}.")
+                    continue
 
                 if not user_input.strip():
                     continue
@@ -319,7 +331,11 @@ class EvaClient:
             pass
 
 if __name__ == "__main__":
-    client = EvaClient()
+    debug_flag = False
+    if len(sys.argv) > 1 and sys.argv[1] == "--debug":
+        debug_flag = True
+
+    client = EvaClient(debug_mode=debug_flag)
     try:
         asyncio.run(client.run())
     except KeyboardInterrupt:

@@ -1,8 +1,7 @@
 from typing import Literal, Any
 from langgraph.graph import StateGraph, START, END
 from src.agents.state import AgentState
-from src.agents.nodes import planner_node, executor_node, reflection_node, context_retrieval_node, memory_extraction_node, tool_execution_node
-from src.agents.tools.file_tools import file_tools
+from src.agents.nodes import os_controller_node, planner_node, executor_node, reflection_node, context_retrieval_node, memory_extraction_node, tool_execution_node
 
 def should_continue(state: AgentState) -> Literal["executor", "end"]:
     """
@@ -21,6 +20,7 @@ def create_eva_graph():
     workflow = StateGraph(AgentState)
 
     # Add the nodes
+    workflow.add_node("os_controller", os_controller_node)
     workflow.add_node("context_retrieval", context_retrieval_node)
     workflow.add_node("planner", planner_node)
     workflow.add_node("executor", executor_node)
@@ -29,7 +29,8 @@ def create_eva_graph():
     workflow.add_node("tools", tool_execution_node)
 
     # Define the edges
-    workflow.add_edge(START, "context_retrieval")
+    workflow.add_edge(START, "os_controller")
+    workflow.add_edge("os_controller", "context_retrieval")
     workflow.add_edge("context_retrieval", "planner")
     workflow.add_edge("planner", "executor")
     workflow.add_edge("executor", "reflection")

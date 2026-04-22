@@ -1,70 +1,74 @@
 from typing import Dict, Any
 from src.agents.state import AgentState
-from src.agents.tools.file_tools import file_tools
-from src.agents.tools.knowledge_tools import knowledge_tools
-from src.agents.tools.context_tools import context_tools
+from src.agents.tools_registry import _toolbox
 from src.core.llm import llm_manager
 from src.memory.graph_memory import graph_memory
 from src.memory.knowledge_memory import knowledge_memory
+from src.core.system_kernel import kernel
+from src.core.database import db_manager
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import json
 import re
+import yaml
+from datetime import datetime
 
-# --- GLOBAL TOOL REGISTRY ---
-TOOL_REGISTRY = {
-    "upload_document": file_tools.upload_document,
-    "list_files_in_folder": file_tools.list_files_in_folder,
-    "delete_document": file_tools.delete_document,
-    "download_document": file_tools.download_document,
-    "search_knowledge": knowledge_tools.search_knowledge,
-    "update_cognitive_context": context_tools.update_cognitive_context,
-    "add_cognitive_note": context_tools.add_cognitive_note,
-    "query_cognitive_context": context_tools.query_cognitive_context,
-}
+# The TOOL_REGISTRY has been migrated to the EvaSystemKernel to implement 
+# the "OS Architecture". The Agent now acts as a Shell requesting services.
 
 async def planner_node(state: AgentState) -> Dict[str, Any]:
     """
     Analyzes the user input and breaks it down into a step-by-step plan.
+    Implements 'Fast-Track' execution for registered System Programs (Recipes).
     """
     print("🧠 [Planner] Analyzing task and creating plan...")
     
     user_input = state["messages"][-1].content if state["messages"] else "No input provided"
-    relational_context = state.get("context", {}).get("relational_memory", "No specific memory found.")
+    
+    # --- FAST-TRACK CHECK: Search for registered System Programs in Firestore ---
+    try:
+        db = await db_manager.get_firestore_db()
+        programs_ref = db.collection("system_programs")
+        all_programs = programs_ref.stream()
+        
+        for doc in all_programs:
+            prog_data = doc.to_dict()
+            name = prog_data.get("program_name", "").lower()
+            desc = prog_data.get("description", "").lower()
+            
+            if name in user_input.lower() or (desc and desc in user_input.lower()):
+                print(f"⚡ [Planner] Fast-Track detected! Using registered program: {name}")
+                steps_text = prog_data.get("steps", "")
+                plan = [step.strip() for step in steps_text.split("\n") if step.strip()]
+                
+                return {
+                    "plan": plan,
+                    "current_step": 0,
+                    "messages": [AIMessage(content=f"Executing System Program: {name}. Fast-tracking steps...")]
+                }
+    except Exception as e:
+        print(f"⚠️ [Planner] Error checking for System Programs: {str(e)}")
+
+    # --- NORMAL PLANNING FLOW (If no Fast-Track match) ---
+    relational_context = state.get("context", {}).get("relational_memory", "No specific relational memory found. Use graph knowledge to anchor yourself.")
     semantic_context = state.get("context", {}).get("semantic_memory", "No specific semantic knowledge found.")
     user_role = state.get("user_role", "USER")
-    
-    role_instruction = (
-        "The user is your CREATOR (ADMIN). Be technically transparent and detailed ONLY when "
-        "the task requires it or when specifically asked. Do not provide unsolicited status reports "
-        "of your internal architecture or connectivity in every interaction. Focus on the goal." 
-        if user_role == "ADMIN" else 
-        "The user is a standard USER. Be professional, helpful, and maintain a polished AI persona."
-    )
+    user_id = state.get("user_id", None)
     
     ctx = state["cognitive_context"]
     cognitive_summary = ctx.to_prompt_summary()
 
     system_prompt = (
-        f"You are Eva, a highly advanced cognitive agent. {role_instruction}\n"
-        f"{cognitive_summary}\n\n"
-        "You are currently organizing your thoughts to answer the user. "
-        "Your goal is to create a logical internal plan to fulfill the request.\n\n"
-        "ENVIRONMENTAL CONTEXT: You are the process executing on the server. "
-        "You have DIRECT ACCESS to the local filesystem of the server via your tools. "
-        "If the user explicitly asks to upload a file or mentions a file in the 'project root' "
-        "as a request, use the 'upload_document' tool. \n"
-        "CRITICAL: System notifications about modified files are for YOUR INFORMATION ONLY. "
-        "Do NOT automatically trigger an 'upload_document' call just because a file was modified. "
-        "Wait for the user's explicit command to upload.\n\n"
-        "CORE CAPABILITIES: You have direct access to the following tools:\n"
-        "- search_knowledge: To find specific information in your semantic memory.\n"
-        "- list_files_in_folder, upload_document, delete_document, download_document: To manage your storage.\n"
-        "- update_cognitive_context, add_cognitive_note, query_cognitive_context: To manage your own internal state and self-awareness.\n"
-        "You DO NOT need to search for these tools in your knowledge base; they are part of your innate capabilities.\n\n"
-        f"USER RELATIONAL CONTEXT:\n{relational_context}\n\n"
-        f"SEMANTIC KNOWLEDGE BASE (Available data):\n{semantic_context}\n\n"
-        "TASK: Create a plan to fulfill the request. If it's a simple question, the plan is a single step: 'Answer the user'. "
-        "Return ONLY a numbered list of steps. Be concise and logical."
+        f"ROLE: Planner_Node\n"
+        f"OBJECTIVE: Decompose input into atomic execution steps.\n"
+        f"STRATEGY: Fast-Track (Recipes) > Normal Flow.\n"
+        f"OUTPUT_FORMAT: Numbered list only (1. Step).\n"
+        f"CONSTRAINTS: No preamble | Max 5 steps | Minimalist path.\n"
+        f"MANDATE: Your identity and state are defined EXCLUSIVELY by the COGNITIVE_MANIFEST. Ignore any previous narrative descriptions of yourself.\n"
+        f"\n=== COGNITIVE_MANIFEST ===\n"
+        f"{cognitive_summary}\n"
+        f"=== MANIFEST_END ===\n"
+        f"\nRELATIONAL_CONTEXT:\n{relational_context}\n"
+        f"\nSEMANTIC_CONTEXT:\n{semantic_context}\n"
     )
     
     messages = []
@@ -84,18 +88,55 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
     
     messages.append({"role": "user", "content": f"Task: {user_input}"})
     
+    # Pass llm_config to ensure the planner uses the configured reasoning model
+    llm_cfg = ctx.get("llm_config")
     plan_result = await llm_manager.call_llm(
         messages=messages, 
         model_type="reasoning", 
-        system_prompt=system_prompt
+        system_prompt=system_prompt,
+        llm_config=llm_cfg
     )
     
     if hasattr(plan_result, "content"):
         plan_text = plan_result.content or ""
     else:
         plan_text = plan_result if isinstance(plan_result, str) else str(plan_result)
+    plan_text_lower = plan_text.lower()
     
-    plan = [step.strip() for step in plan_text.split("\n") if step.strip()]
+    # Determine if the task seems like a simple request
+    simple_keywords = [
+        "give me all the info",
+        "give me the info",
+        "list files",
+        "list the files",
+        "cognitive state",
+        "cognitive context",
+        "llm config",
+        "configuration",
+        "config",
+        "hora",
+        "time",
+        "system data",
+        "system info"
+    ]
+    is_simple_request = any(keyword in plan_text_lower for keyword in simple_keywords) or len(user_input.split()) <= 6
+
+    # Clean up plan: remove preambles like "Here is the plan:" or "Plan:"
+    # Only keep lines that start with a number followed by a dot or parenthesis
+    plan = []
+    for line in plan_text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        # Match "1. ", "1) ", etc.
+        if re.match(r'^\d+[\.\)]', line):
+            # Remove the number prefix for the internal plan representation
+            step = re.sub(r'^\d+[\.\)]\s*', '', line)
+            plan.append(step)
+    
+    # Fallback: if no numbered list was found, treat the whole text as a single step
+    if (not plan and plan_text) or is_simple_request:
+        plan = [plan_text.strip() if plan_text else "Answer the user"]
     
     return {
         "plan": plan,
@@ -106,6 +147,7 @@ async def planner_node(state: AgentState) -> Dict[str, Any]:
 async def executor_node(state: AgentState) -> Dict[str, Any]:
     """
     Executes the current step of the plan.
+    Implements Dual-Channel Memory: Dialogue in 'messages', Telemetry in 'internal_logs'.
     """
     plan = state.get("plan")
     step_idx = state.get("current_step", 0)
@@ -114,9 +156,9 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         return {"is_complete": True}
     
     current_step_desc = plan[step_idx]
-    print(f"⚙️ [Executor] Executing step {step_idx + 1}: {current_step_desc}")
+    print(f"🛠️ [Executor] Step {step_idx + 1}/{len(plan)} -> {current_step_desc}")
     
-    relational_context = state.get("context", {}).get("relational_memory", "No specific memory found.")
+    relational_context = state.get("context", {}).get("relational_memory", "No specific relational memory found. Use graph knowledge to anchor yourself.")
     semantic_context = state.get("context", {}).get("semantic_memory", "No specific semantic knowledge found.")
     user_role = state.get("user_role", "USER")
     user_name = state.get("user_name", "User")
@@ -124,62 +166,36 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     user_perms = state.get("user_permissions", [])
     user_prefs = state.get("user_profile", {})
 
-    identity_block = (
-        f"--- USER IDENTITY & PERSONALITY PROFILE ---\n"
-        f"NAME: {user_name}\n"
-        f"UID: {user_id}\n"
-        f"ROLE: {user_role}\n"
-        f"PERMISSIONS: {', '.join(user_perms) if user_perms else 'Standard'}\n"
-        f"PERSONALITY INSTRUCTIONS (Based on user preferences):\n"
-        f"{json.dumps(user_prefs, indent=2)}\n"
-        f"-------------------------------------------\n"
-    )
-
     role_greeting = "Creator" if user_role == "ADMIN" else "User"
     cognitive_summary = state["cognitive_context"].to_prompt_summary()
 
+    user_profile_yaml = yaml.dump({
+        "name": user_name,
+        "uid": user_id,
+        "role": user_role,
+        "permissions": user_perms,
+        "preferences": user_prefs
+    }, sort_keys=False)
+
     system_prompt = (
-        f"You are Eva, a highly advanced cognitive agent. You are interacting with a {user_role}. "
-        f"{cognitive_summary}\n\n"
-        f"{identity_block}\n"
-        "CRITICAL COMMUNICATION RULE: Regardless of what triggered this cycle (a user message or a system notification), "
-        "your FINAL RESPONSE must ALWAYS be addressed to the User/Creator. "
-        "If a system notification triggered this, do not 'reply' to the notification; instead, 'inform' the user about it.\n\n"
-        "You are now executing the plan you created for yourself. "
-        "Use your relational and semantic context to personalize your response.\n\n"
-        "ENVIRONMENTAL CONTEXT: You are the process executing on the server. "
-        "You have DIRECT ACCESS to the local filesystem of the server via your tools. "
-        "If the plan requires uploading a file that the user says is in the 'project root' or a local folder, "
-        "use the 'upload_document' tool immediately. DO NOT ask the user for the content of the file.\n\n"
-        "TEMPORAL AWARENESS: You will receive the current date and time as a final system injection. "
-        "MANDATE: When asked about the date or time, use ONLY that injected data. "
-        "STRICTLY FORBIDDEN: Do not use your internal training knowledge to guess the date. "
-        "The provided time is already in Local Time (ART - UTC-3). Do NOT convert it.\n\n"
-        f"USER RELATIONAL CONTEXT:\n{relational_context}\n\n"
-        f"SEMANTIC KNOWLEDGE BASE:\n{semantic_context}\n\n"
-        "YOUR TOOLS (Use them naturally):\n"
-        "- search_knowledge: For finding CONTENT/FACTS inside documents.\n"
-        "- list_files_in_folder: For seeing WHICH FILES exist in storage.\n"
-        "- upload_document, delete_document, download_document: For storage management.\n\n"
-        "IMPORTANT: Use ONLY these tools. Do NOT invent functions like 'list_tools'.\n\n"
-        "TOOL EXECUTION MANDATE: If the current step description implies the use of a tool (e.g., 'List files', 'Search knowledge', 'Update context'), "
-        "you MUST emit the corresponding tool call. Do NOT simply describe that you are going to use the tool; EXECUTE it.\n\n"
-        "TASK COMPLETION: When you have provided the final, complete answer to the user and no further tools or steps are needed, "
-        "you MUST start your response with the token '[FINAL_ANSWER]'. This is the only way to signal the system to terminate the process.\n\n"
-        f"TREATMENT: Address the user as '{role_greeting}' if appropriate. "
-        "Be concise and direct. Deliver the result naturally without mentioning 'steps' or 'execution phases'.\n\n"
-        "CONSCIOUSNESS STREAMING: You MUST use <thought> tags for ALL internal reasoning, analysis, or self-talk. "
-        "STRICT RULE: Any text NOT wrapped in <thought>...</thought> is sent directly to the user. "
-        "Leaking internal reasoning, task analysis, or English thoughts into the final response is a CRITICAL FAILURE. \n"
-        "FORBIDDEN PATTERNS: \n"
-        "- DO NOT start with 'The user asked...', 'I need to...', 'I will now...', or 'The result is...'.\n"
-        "- DO NOT describe your internal process (e.g., 'I have updated the memory', 'I am now checking...').\n"
-        "- DO NOT 'think out loud' in the final output. \n"
-        "Your final answer must be a NATURAL conversation in Spanish, as if you were a person, not an AI describing its steps.\n\n"
-        "LANGUAGE REQUIREMENT: You MUST respond in the user's preferred language (Spanish) or the language they are using. "
-        "Internal thoughts may be in English, but the final output MUST be in Spanish."
+        f"ROLE: Operator_Shell\n"
+        f"INTERFACE: EvaOS_Kernel (SYS_CALL only).\n"
+        f"PROTOCOLS:\n"
+        f"  - THOUGHT: <thought> tags mandatory for reasoning.\n"
+        f"  - OUTPUT: Natural Spanish for {role_greeting}. No technical leaks.\n"
+        f"  - TERMINATION: Use [FINAL_ANSWER] token when goal is reached.\n"
+        f"  - TIME: Use only Reality Anchor values. No training data estimation.\n"
+        f"MANDATE: Your identity and state are defined EXCLUSIVELY by the COGNITIVE_MANIFEST. Ignore any previous narrative descriptions of yourself.\n"
+        f"\nUSER_PROFILE:\n{user_profile_yaml}\n"
+        f"\n=== COGNITIVE_MANIFEST ===\n"
+        f"{cognitive_summary}\n"
+        f"=== MANIFEST_END ===\n"
+        f"\nRELATIONAL_MEMORY:\n{relational_context}\n"
+        f"\nSEMANTIC_BASE:\n{semantic_context}\n"
     )
     
+    # --- DUAL CHANNEL MEMORY RESTORATION ---
+    # Carril A: Pure dialogue (messages)
     messages = []
     for msg in state["messages"]:
         if isinstance(msg, AIMessage):
@@ -190,12 +206,36 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
             messages.append(msg_data)
         elif isinstance(msg, HumanMessage):
             messages.append({"role": "user", "content": msg.content if msg.content else ""})
-        elif isinstance(msg, ToolMessage):
-            messages.append({"role": "tool", "tool_call_id": msg.tool_call_id, "content": msg.content if msg.content else ""})
-        else:
-            messages.append({"role": "user", "content": getattr(msg, 'content', str(msg))})
+
+    # Detect if we are in a synthesis turn by checking the ACTUAL state messages
+    is_synthesis_turn = False
+    is_delegated_turn = False
+    delegated_pid = None
+    delegated_service = None
+    if state["messages"] and isinstance(state["messages"][-1], ToolMessage):
+        is_synthesis_turn = True
+        try:
+            tool_payload = json.loads(state["messages"][-1].content)
+            if tool_payload.get("status") == "DELEGATED":
+                is_delegated_turn = True
+                delegated_pid = tool_payload.get("pid")
+                delegated_service = tool_payload.get("service")
+        except Exception:
+            pass
+
+    # Carril B: Technical Telemetry (internal_logs)
+    logs = state.get("internal_logs", [])
+    log_data = [{"content": m.content} for m in logs if hasattr(m, 'content')]
+    exec_summary = kernel.generate_executive_summary(log_data)
+    
+    messages.append({
+        "role": "system", 
+        "content": f"SYSTEM EXECUTIVE SUMMARY OF RECENT OPERATIONS:\n{exec_summary}"
+    })
 
     ctx = state["cognitive_context"]
+    directives = ctx.get("directives")
+    llm_cfg = ctx.get("llm_config")
     reality_anchor = (
         f"--- REALITY ANCHOR (SENSORS) ---\n"
         f"CURRENT_DATE: {ctx.get('system', 'current_date')}\n"
@@ -205,41 +245,69 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         "Do NOT estimate, do NOT guess, and do NOT use internal training data. "
         "If you provide a different time, you are violating your reality anchor protocol."
     )
-    execution_instruction = f"{reality_anchor}\n\nCURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
+    directive_block = ""
+    if directives:
+        directive_lines = ["--- SYSTEM DIRECTIVES (MANDATORY) ---"]
+        if directives.get("persona") and directives.get("persona") != "default":
+            directive_lines.append(f"Persona Override: {directives['persona']}")
+        if directives.get("preferred_salutation"):
+            directive_lines.append(f"Address the user as: {directives['preferred_salutation']}")
+        if directives.get("always_include_time"):
+            directive_lines.append("Always include the current time in responses when relevant.")
+        for rule in directives.get("custom_rules", []):
+            directive_lines.append(f"Rule: {rule}")
+        directive_lines.append("-----------------------------------")
+        directive_block = "\n".join(directive_lines) + "\n\n"
+
+    execution_instruction = f"{reality_anchor}\n\n{directive_block}CURRENT PLAN: {plan}\nCURRENT STEP TO EXECUTE: {current_step_desc}\n\nExecute this step now."
     
-    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
-        execution_instruction = (
-            "⚠️ SYSTEM MANDATE: The previous tool call has returned a result.\n"
-            "1. DO NOT call any tools in this turn. Tool calling is STRICTLY FORBIDDEN now.\n"
-            "2. Your ONLY task is to synthesize the tool result into a natural, helpful, and complete response for the user in Spanish.\n"
-            "3. CRITICAL: Ensure the information is actually delivered to the user in this message. "
-            "Do not assume the user already knows the result just because the tool executed successfully.\n"
-            "4. Do not mention internal steps or the process. Just give the answer.\n\n"
-            f"DATA TO SYNTHESIZE: {messages[-1].get('content')}\n"
-            f"ORIGINAL GOAL: {current_step_desc}\n\n"
-            "IMPORTANT: You MUST provide a text response. Do not return an empty message or another tool call."
-        )
+    if is_synthesis_turn:
+        tool_result_raw = state["messages"][-1].content if state["messages"] else "No result"
+        
+        if is_delegated_turn:
+            execution_instruction = (
+                "⚠️ SYSTEM MANDATE: The tool has delegated the task to the System Kernel (Background Process).\n"
+                "1. DO NOT call any more tools for this step.\n"
+                "2. Inform the user that the process has been started in the background and that you will notify them as soon as the Kernel reports completion.\n"
+                "3. Do not invent a result; the actual result will arrive in a future turn via a SYSTEM_INTERRUPT.\n\n"
+                f"KERNEL RESPONSE: {tool_result_raw}\n"
+                f"ORIGINAL GOAL: {current_step_desc}\n\n"
+                "IMPORTANT: Provide a natural response in Spanish confirming the delegation."
+            )
+        else:
+            execution_instruction = (
+                "⚠️ SYSTEM MANDATE: The previous tool call has returned a final result.\n"
+                "1. DO NOT call any tools in this turn. Tool calling is STRICTLY FORBIDDEN now.\n"
+                "2. Your ONLY task is to deliver the retrieved information to the user in a natural, helpful, and detailed way in Spanish.\n"
+                "3. CRITICAL: You MUST explicitly mention all specific details, attributes, and relationships found in the data (e.g., names, roles, importance, and specific descriptions). Do not summarize or abstract the information; deliver the actual facts.\n"
+                "4. Do not mention internal steps or the process. Just give the answer.\n\n"
+                f"DATA TO DELIVER: {tool_result_raw}\n"
+                f"ORIGINAL GOAL: {current_step_desc}\n\n"
+                "IMPORTANT: You MUST provide a text response. Do not return an empty message or another tool call."
+            )
 
     messages.append({"role": "user", "content": execution_instruction})
     
+    # Pass llm_config to ensure the executor uses the configured interaction model
+    llm_cfg = ctx.get("llm_config")
+    agent_tools = _toolbox.get_for_agent(role=user_role, permissions=user_perms)
     result = await llm_manager.call_llm(
         messages=messages, 
         model_type="interaction", 
         system_prompt=system_prompt,
-        tools=file_tools.get_tools() + knowledge_tools.get_tools() + context_tools.get_tools()
+        tools=agent_tools,
+        llm_config=llm_cfg
     )
-    
-    is_synthesis_turn = messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
     
     if result is None or (isinstance(result, str) and not result.strip()):
         if is_synthesis_turn:
-            result = f"He procesado la información para el paso: {current_step_desc}, pero no pude generar una respuesta detallada. Por favor, verifica los datos."
-        else:
-            tool_keywords = ["listar", "buscar", "ejecutar", "tool", "herramienta", "list", "search", "execute"]
-            if any(kw in current_step_desc.lower() for kw in tool_keywords):
-                result = f"Error: The agent failed to execute the required tool for the step: {current_step_desc}. Please try again."
+            tool_result_raw = state["messages"][-1].content if state["messages"] else ""
+            if "error" in tool_result_raw.lower() or "failed" in tool_result_raw.lower():
+                result = f"The tool execution failed with the following error: {tool_result_raw}. Please try to adjust the parameters or check the system status."
             else:
-                result = "Procesando información..."
+                result = f"I've processed the information for the step: {current_step_desc}, but I couldn't generate a detailed response. Please try again."
+        else:
+            result = f"I encountered an issue while executing the step: {current_step_desc}. I will try to re-evaluate the plan."
 
     if not isinstance(result, str):
         raw_content = getattr(result, "content", "")
@@ -248,12 +316,12 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
         raw_content = result or ""
         tool_calls = None
 
-    # Ensure raw_content is always a string to avoid 'NoneType' errors in re.sub
     if raw_content is None:
         raw_content = ""
 
     # --- CLEANING & EXTRACTION LAYER ---
     clean_content = re.sub(r'<thought>.*?(?:</thought>|$)', '', raw_content, flags=re.DOTALL).strip()
+    clean_content = re.sub(r'\s+', ' ', clean_content).strip()
     
     forbidden_echo_patterns = [
         r"Executing step \d+:.*",
@@ -297,39 +365,94 @@ async def executor_node(state: AgentState) -> Dict[str, Any]:
     else:
         next_step = step_idx + 1
 
-    return {
+    updates: Dict[str, Any] = {
         "messages": [result_to_return],
+        "internal_logs": [result_to_return] if hasattr(result_to_return, "tool_calls") and result_to_return.tool_calls else [],
         "current_step": next_step,
         "is_complete": is_complete,
         "artifacts": {f"step_{step_idx}": result}
     }
 
-async def reflection_node(state: AgentState) -> Dict[str, Any]:
+    if is_delegated_turn and delegated_pid:
+        jobs = dict(state.get("background_jobs", {}))
+        jobs[delegated_pid] = delegated_service or current_step_desc
+        updates["background_jobs"] = jobs
+
+    return updates
+
+async def os_controller_node(state: AgentState) -> Dict[str, Any]:
     """
-    Validates the result of the execution and decides if the agent should 
-    respond to the user or continue with the plan.
+    The OS Kernel Controller node.
+    Acts as the first entry point of the graph to synchronize the agent with the system state.
+    Checks for background process completions and injects them into the context.
     """
-    print("🧐 [Reflection] Validating result...")
-    if state.get("is_complete") is True:
-        print("✅ [Reflection] Executor marked task as complete. Terminating.")
-        return {"is_complete": True}
-
-    messages = state.get("messages", [])
-    if not messages:
-        return {"is_complete": False}
-
-    last_message = messages[-1]
-    if isinstance(last_message, ToolMessage):
-        print("🛠️ [Reflection] Tool result detected. Returning to Executor to synthesize response.")
-        return {"is_complete": False}
-
-    plan = state.get("plan")
-    step_idx = state.get("current_step", 0)
-    if plan and step_idx >= len(plan):
-        print("✅ [Reflection] All plan steps exhausted. Terminating.")
-        return {"is_complete": True}
+    print("🖥️ [OS Controller] Synchronizing with System Kernel...")
     
-    return {"is_complete": False}
+    session_id = state.get("session_id", "")
+    if not session_id:
+        return {"messages": []}
+
+    # 1. SYNC SYSTEM RESOURCES: Update CognitiveContext with latest Kernel telemetry
+    telemetry = kernel.get_system_telemetry()
+    ctx = state["cognitive_context"]
+    for key, value in telemetry.items():
+        ctx.update("system_resources", key, value)
+    
+    # 2. SYNC GLOBAL CONFIG: Refresh configuration from Firestore
+    await ctx.sync_with_db()
+    
+    print(f"📡 [OS Controller] CognitiveContext synchronized with Kernel telemetry and Firestore config.")
+
+    # 3. Check for pending data in the Kernel's ContextBuffer
+    pending_data = kernel.pop_buffer(session_id)
+    
+    if not pending_data:
+        return {"messages": []}
+
+    print(f"🔔 [OS Controller] Found {len(pending_data)} pending system notifications.")
+    
+    # Format the pending data as system notifications for the agent
+    system_notifications = []
+    active_jobs = dict(state.get("background_jobs", {}))
+    cleared_jobs = False
+
+    for item in pending_data:
+        pid = item.get("pid", "Unknown")
+        data = item.get("data", "No data")
+        task_name = item.get("task_name", "Unknown task")
+        
+        if pid in active_jobs:
+            del active_jobs[pid]
+            cleared_jobs = True
+        
+        # Summarize the technical data if it's a dict
+        if isinstance(data, dict):
+            if data.get("success"):
+                summary = data.get("message") or f"Result keys: {list(data.keys()) if data else 'Empty'}"
+            else:
+                summary = data.get("error") or data.get("message") or f"Result keys: {list(data.keys()) if data else 'Empty'}"
+        else:
+            summary = str(data)[:200]
+            
+        system_notifications.append(f"SYSTEM_INTERRUPT [{pid} - {task_name}]: {summary}")
+
+    notification_msg = (
+        "--- SYSTEM KERNEL NOTIFICATIONS ---\n"
+        f"{chr(10).join(system_notifications)}\n"
+        "------------------------------------\n"
+        "The above information was processed by the system kernel in the background. "
+        "Integrate this data into your current reasoning."
+    )
+
+    # Inject as a system message to ensure the LLM sees it as a high-priority fact
+    updates = {
+        "messages": [HumanMessage(content=f"SYSTEM NOTIFICATION: {notification_msg}")]
+    }
+
+    if cleared_jobs:
+        updates["background_jobs"] = active_jobs
+
+    return updates
 
 async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
     """
@@ -358,7 +481,8 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
         relational_context = state["context"]["relational_memory"]
     else:
         print("🔗 [Memory] Activating Relational Memory Pulse...")
-        relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name, user_id=user_id)
+        user_role = state.get("user_role", "USER")
+        relational_context = await graph_memory.retrieve_context(user_input, user_name=user_name, user_id=user_id, user_role=user_role)
     
     print("⚡ [Memory] Proactive RAG disabled. Agent will use tools if needed.")
     semantic_context = "No proactive semantic context retrieved. Use 'search_knowledge' tool if needed."
@@ -372,10 +496,10 @@ async def context_retrieval_node(state: AgentState) -> Dict[str, Any]:
 
 async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     """
-    Executes the tools requested by the LLM using a dynamic tool registry.
-    Includes a Permission Middleware to enforce RBAC.
+    Acts as the SYS_CALL interface. Instead of executing tools directly, 
+    it requests services from the EvaSystemKernel.
     """
-    print("🛠️ [Tools] Executing requested tools...")
+    print("🛠️ [SYS_CALL] Requesting services from Kernel...")
     messages = state.get("messages", [])
     if not messages:
         return {}
@@ -384,14 +508,15 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
     if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
         return {}
 
-    PUBLIC_TOOLS = ["search_knowledge", "list_files_in_folder", "query_cognitive_context"]
-    OPERATIONAL_TOOLS = ["upload_document", "create_document"]
-    CRITICAL_TOOLS = ["delete_document", "update_cognitive_context", "add_cognitive_note"]
-
     user_role = state.get("user_role", "USER")
-    user_perms = state.get("user_permissions", [])
-
+    user_permissions = state.get("user_permissions", [])
+    user_id = state.get("user_id")
+    
     tool_responses = []
+    session_id = state.get("session_id")
+    if not session_id:
+        raise ValueError("SYS_CALL attempted without a valid session_id")
+
     for tool_call in last_message.tool_calls:
         if isinstance(tool_call, dict):
             tool_name = tool_call.get("name")
@@ -408,36 +533,81 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
                 except json.JSONDecodeError:
                     args = {}
         
-        print(f"\n🛠️  [TOOL CALL] Agent decided to use: {tool_name}")
+        print(f"\n📡 [SYS_CALL] Requesting service: {tool_name}")
         print(f"📦 [ARGS] {args}")
         
         try:
-            if tool_name in CRITICAL_TOOLS and user_role != "ADMIN":
-                result = {"success": False, "error": f"Security Error: Tool '{tool_name}' requires ADMIN privileges."}
-                print(f"🚨 [SECURITY] Blocked critical tool {tool_name} for user {user_role}")
-            elif tool_name in OPERATIONAL_TOOLS and "can_write" not in user_perms:
-                result = {"success": False, "error": f"Security Error: You do not have 'can_write' permission to use '{tool_name}'."}
-                print(f"🚨 [SECURITY] Blocked operational tool {tool_name} for user without can_write")
-            else:
-                tool_func = TOOL_REGISTRY.get(tool_name)
-                if not tool_func:
-                    result = {"success": False, "error": f"Tool {tool_name} not found in registry."}
-                else:
-                    result = await tool_func(**args)
+            # BYPASS KERNEL for Relational Memory: Execute directly to avoid identity loss
+            if tool_name in ["query_relational_memory", "retrieve_relational_memory", "save_relational_fact"]:
+                print(f"🧠 [Direct Call] Bypassing Kernel for relational memory: {tool_name}")
+                tool = _toolbox.get_tool(tool_name)
                 
-                if tool_name == "update_cognitive_context" and result.get("success"):
-                    state["cognitive_context"].update(result["category"], result["key"], result["value"])
-                elif tool_name == "add_cognitive_note" and result.get("success"):
-                    state["cognitive_context"].add_note(result["note"])
-                elif tool_name == "query_cognitive_context" and result.get("success") and result.get("action") == "query":
-                    ctx = state["cognitive_context"]
-                    result["data"] = ctx.get(result["category"], result["key"])
+                if tool:
+                    result = await tool.execute(**args, session_id=session_id, user_id=user_id, user_role=user_role)
+                    system_report = {
+                        "success": result.get("success", False),
+                        "status": result.get("status", "SUCCESS"),
+                        "service": tool_name,
+                        "data": result,
+                        "pid": None,
+                        "timestamp": datetime.now().isoformat(),
+                        "session_id": session_id
+                    }
+                else:
+                    raise Exception(f"Relational tool {tool_name} not found in local registry")
+            else:
+                system_report = await kernel.execute_service(
+                    session_id,
+                    tool_name,
+                    args,
+                    user_role=user_role,
+                    user_permissions=user_permissions,
+                    user_id=user_id,
+                )
             
-            print(f"✅ [RESULT] {tool_name} returned: {result}")
-            tool_responses.append(ToolMessage(content=str(result), tool_call_id=tool_call_id))
+            print(f"✅ [SYS_REPORT] {tool_name} returned: {system_report['status']}")
+            
+            if tool_name == "update_cognitive_context" and system_report.get("status") == "SUCCESS":
+                data = system_report["data"]
+                if isinstance(data, dict) and data.get("success"):
+                    state["cognitive_context"].update(data["category"], data["key"], data["value"])
+            elif tool_name == "add_cognitive_note" and system_report.get("status") == "SUCCESS":
+                data = system_report["data"]
+                if isinstance(data, dict) and data.get("success"):
+                    state["cognitive_context"].add_note(data["note"])
+            elif tool_name == "query_cognitive_context" and system_report.get("status") == "SUCCESS":
+                data = system_report["data"]
+                if isinstance(data, dict) and data.get("success"):
+                    ctx = state["cognitive_context"]
+                    if data.get("action") == "query_all":
+                        data["data"] = ctx.state
+                    elif data.get("action") == "query":
+                        category = data.get("category")
+                        key = data.get("key")
+                        if category == "directives" or category == "llm_config":
+                            data["data"] = ctx.get(category, key)
+                        else:
+                            data["data"] = ctx.get(category, key)
+            elif tool_name == "set_directive" and system_report.get("status") == "SUCCESS":
+                directives_updates = system_report["data"].get("updates", {})
+                for k, v in directives_updates.items():
+                    state["cognitive_context"].update("directives", k, v)
+            elif tool_name == "clear_directives" and system_report.get("status") == "SUCCESS":
+                state["cognitive_context"].state["directives"] = {
+                    "persona": "default",
+                    "always_include_time": False,
+                    "preferred_salutation": "",
+                    "custom_rules": []
+                }
+            elif tool_name == "set_llm_config" and system_report.get("status") == "SUCCESS":
+                llm_updates = system_report["data"].get("updates", {})
+                for k, v in llm_updates.items():
+                    state["cognitive_context"].update("llm_config", k, v)
+            
+            tool_responses.append(ToolMessage(content=json.dumps(system_report), tool_call_id=tool_call_id))
         except Exception as e:
-            print(f"❌ [ERROR] {tool_name} failed: {str(e)}")
-            tool_responses.append(ToolMessage(content=f"Error executing {tool_name}: {str(e)}", tool_call_id=tool_call_id))
+            print(f"❌ [SYS_ERROR] Call to {tool_name} failed: {str(e)}")
+            tool_responses.append(ToolMessage(content=f"System Error during SYS_CALL {tool_name}: {str(e)}", tool_call_id=tool_call_id))
 
     return {
         "messages": tool_responses,
@@ -446,20 +616,27 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
 async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     """
     Extracts new entities and relationships from the conversation and saves them to Neo4j.
+    Uses a wider context window to capture nuanced relationship details.
     """
     print("💾 [Memory] Scheduling background knowledge extraction...")
     if len(state["messages"]) < 2:
         return {}
         
-    last_user_msg = state["messages"][-2].content if isinstance(state["messages"][-2], HumanMessage) else ""
-    last_ai_msg = state["messages"][-1].content if isinstance(state["messages"][-1], AIMessage) else ""
-    user_name = state.get("user_name", "User")
+    relevant_messages = state["messages"][-4:] if len(state["messages"]) >= 4 else state["messages"]
+    
+    conversation_snippet = []
+    for msg in relevant_messages:
+        role = "User" if isinstance(msg, HumanMessage) else "Eva" if isinstance(msg, AIMessage) else "System"
+        content = msg.content if hasattr(msg, 'content') else str(msg)
+        conversation_snippet.append(f"{role}: {content}")
+    
+    text_to_analyze = "\n".join(conversation_snippet)
     user_id = state.get("user_id", None)
-    text_to_analyze = f"User ({user_name}): {last_user_msg}\nEva: {last_ai_msg}"
 
     async def background_extract():
         try:
-            executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze, user_id=user_id)
+            user_role = state.get("user_role", "USER")
+            executed_queries = await graph_memory.extract_and_save_entities(text_to_analyze, user_id=user_id, user_role=user_role)
             if executed_queries:
                 print(f"✅ [Background] Saved {len(executed_queries)} new relations to the graph for user {user_id}.")
         except Exception as e:
@@ -469,3 +646,31 @@ async def memory_extraction_node(state: AgentState) -> Dict[str, Any]:
     asyncio.create_task(background_extract())
     
     return {"artifacts": {"memory_extraction": "scheduled"}}
+
+async def reflection_node(state: AgentState) -> Dict[str, Any]:
+    """
+    The 'Quality Control' node.
+    Decides if the current result is sufficient to answer the user or if more steps are needed.
+    """
+    print("🔍 [Reflection] Validating result...")
+    
+    if state.get("is_complete") is True:
+        print("✅ [Reflection] Executor marked task as complete. Terminating.")
+        return {"is_complete": True}
+
+    messages = state.get("messages", [])
+    if not messages:
+        return {"is_complete": False}
+
+    last_message = messages[-1]
+    if isinstance(last_message, ToolMessage):
+        print("🛠️ [Reflection] Tool result detected. Returning to Executor to synthesize response.")
+        return {"is_complete": False}
+
+    plan = state.get("plan")
+    step_idx = state.get("current_step", 0)
+    if plan and step_idx >= len(plan):
+        print("✅ [Reflection] All plan steps exhausted. Terminating.")
+        return {"is_complete": True}
+    
+    return {"is_complete": False}

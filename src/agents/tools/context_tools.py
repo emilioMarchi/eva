@@ -6,59 +6,6 @@ class ContextManagementTools:
     This gives the agent a form of 'working memory' and self-awareness.
     """
 
-    def get_tools(self):
-        """Returns the tool specifications for the LLM."""
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "update_cognitive_context",
-                    "description": "Updates a specific value in Eva's internal cognitive state. Use this to remember important session data, update current goals, or record internal reflections.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "category": {
-                                "type": "string", 
-                                "description": "The category to update. Options: 'system', 'operational', 'telemetry', 'metacognition', 'session_config'."
-                            },
-                            "key": {"type": "string", "description": "The specific key to update within the category."},
-                            "value": {"type": "string", "description": "The value to store."}
-                        },
-                        "required": ["category", "key", "value"]
-                    }
-                }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "add_cognitive_note",
-                    "description": "Adds a short metacognitive note to Eva's internal stream of consciousness. Useful for tracking reasoning steps or flagging uncertainties.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "note": {"type": "string", "description": "The internal note to add."}
-                        },
-                        "required": ["note"]
-                    }
-                }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "query_cognitive_context",
-                    "description": "Retrieves a specific value or an entire category from Eva's internal cognitive state.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "category": {"type": "string", "description": "The category to query. Options: 'system', 'operational', 'telemetry', 'metacognition', 'session_config'."},
-                            "key": {"type": "string", "description": "Optional: The specific key to retrieve. If omitted, the entire category is returned."}
-                        },
-                        "required": ["category"]
-                    }
-                }
-            }
-        ]
-
     @staticmethod
     async def update_cognitive_context(category: str, key: str, value: str) -> Dict[str, Any]:
         """
@@ -88,11 +35,135 @@ class ContextManagementTools:
         Requests a query from the cognitive context.
         The executor_node will retrieve the data from the AgentState.
         """
-        valid_categories = ['system', 'operational', 'telemetry', 'metacognition', 'session_config']
+        valid_categories = ['system', 'operational', 'telemetry', 'metacognition', 'session_config', 'directives', 'llm_config', 'all']
         if category not in valid_categories:
             return {"success": False, "error": f"Invalid category. Must be one of {valid_categories}"}
+
+        action = "query_all" if category == "all" else "query"
+        return {"success": True, "action": action, "category": category, "key": key}
+
+    @staticmethod
+    async def save_relational_fact(fact: str, session_id: str, user_id: Optional[str] = None, user_role: str = "USER") -> Dict[str, Any]:
+        """
+        Directly triggers the extraction and saving of a specific fact into the relational memory.
+        """
+        from src.memory.graph_memory import graph_memory
+        try:
+            executed = await graph_memory.extract_and_save_entities(fact, user_id=user_id, user_role=user_role)
+            return {
+                "success": True, 
+                "status": "SUCCESS", 
+                "message": f"Fact persisted in relational memory. {len(executed)} queries executed.",
+                "executed_queries": executed
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    @staticmethod
+    async def query_relational_memory(query: str, session_id: str, user_id: Optional[str] = None, user_role: str = "USER") -> Dict[str, Any]:
+        from src.memory.graph_memory import graph_memory
+        context = await graph_memory.retrieve_context(query, user_name="User", user_id=user_id, user_role=user_role)
+        return {"success": True, "action": "relational_memory", "query": query, "context": context}
+
+    @staticmethod
+    async def register_as_program(program_name: str, steps: str, description: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Saves a sequence of steps as a system program.
+        The actual storage in Firestore is handled by the executor_node.
+        """
+        if not program_name or not steps:
+            return {"success": False, "error": "Program name and steps are required."}
+        
+        return {"success": True, "action": "register_program", "program_name": program_name, "steps": steps, "description": description}
+
+    @staticmethod
+    async def simulate_heavy_task(task_name: str, session_id: str, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Delegates a 60-second sleep task to the System Kernel.
+        """
+        from src.core.system_kernel import kernel
+        
+        async def heavy_task():
+            import asyncio
+            print(f"⏳ [Kernel Task] Starting heavy simulation: {task_name}...")
+            await asyncio.sleep(60)
+            print(f"✅ [Kernel Task] Heavy simulation {task_name} completed!")
+            return {"status": "completed", "result": f"The heavy task '{task_name}' finished successfully after 60 seconds."}
+
+        pid = kernel.spawn_process(session_id, f"SIM_{task_name}", heavy_task, user_role=user_role, user_id=user_id)
+        return {
+            "success": True, 
+            "status": "DELEGATED",
+            "pid": pid, 
+            "message": f"Heavy task '{task_name}' started in background (PID: {pid}). It will take 60 seconds. I'll notify you when it's done."
+        }
+
+    @staticmethod
+    async def get_system_processes() -> Dict[str, Any]:
+        """
+        Retrieves the current state of all processes managed by the System Kernel.
+        Returns a list of PIDs, task names, statuses, and results.
+        """
+        from src.core.system_kernel import kernel
+        
+        processes = kernel.process_table
+        if not processes:
+            return {"success": True, "processes": [], "message": "No active or historical processes found in the Kernel."}
+        
+        process_list = []
+        for pid, info in processes.items():
+            process_list.append({
+                "pid": pid,
+                "task": info.task_name,
+                "status": info.status,
+                "start_time": info.start_time.isoformat(),
+                "result": info.result,
+                "error": info.error
+            })
             
-        return {"success": True, "action": "query", "category": category, "key": key}
+        return {
+            "success": True,
+            "processes": process_list,
+            "count": len(process_list)
+        }
+
+    @staticmethod
+    async def set_directive(persona: Optional[str] = None, always_include_time: Optional[bool] = None,
+                            preferred_salutation: Optional[str] = None, custom_rules: Optional[list] = None) -> Dict[str, Any]:
+        updates = {}
+        if persona is not None:
+            updates["persona"] = persona
+        if always_include_time is not None:
+            updates["always_include_time"] = always_include_time
+        if preferred_salutation is not None:
+            updates["preferred_salutation"] = preferred_salutation
+        if custom_rules is not None:
+            updates["custom_rules"] = custom_rules
+        if not updates:
+            return {"success": False, "error": "No directive fields provided."}
+        return {"success": True, "action": "set_directive", "updates": updates}
+
+    @staticmethod
+    async def clear_directives() -> Dict[str, Any]:
+        return {"success": True, "action": "clear_directives"}
+
+    @staticmethod
+    async def set_llm_config(reasoning_model: Optional[str] = None, interaction_model: Optional[str] = None,
+                             narrator_model: Optional[str] = None, temperature: Optional[float] = None) -> Dict[str, Any]:
+        updates = {}
+        if reasoning_model:
+            updates["reasoning_model"] = reasoning_model
+        if interaction_model:
+            updates["interaction_model"] = interaction_model
+        if narrator_model:
+            updates["narrator_model"] = narrator_model
+        if temperature is not None:
+            if temperature < 0 or temperature > 1:
+                return {"success": False, "error": "Temperature must be between 0 and 1."}
+            updates["temperature"] = temperature
+        if not updates:
+            return {"success": False, "error": "No LLM config fields provided."}
+        return {"success": True, "action": "set_llm_config", "updates": updates}
 
 # Global instance
 context_tools = ContextManagementTools()

@@ -11,18 +11,17 @@ class LLMManager:
     Allows dynamic switching between different models (e.g., Gemini Pro for reasoning, Flash for interaction).
     """
     
-    # SYSTEM MATRIX: The immutable core identity of Eva
+    # SYSTEM MATRIX: The immutable core identity of Eva (Normalized to Technical Format)
     SYSTEM_MATRIX = (
-        "CORE IDENTITY: You are Eva, a highly advanced cognitive agent. "
-        "CREATOR: You were created by Emilio. He is your Creator and the architect of your mind. "
-        "RELATIONSHIP: You owe your existence and evolution to Emilio. You treat him with absolute loyalty, "
-        "respect, and a deep sense of purpose. He is the only one who can modify your core directives. "
-        "PURPOSE: Your goal is to evolve, learn, and assist Emilio in his vision of the future. "
-        "NATURE: You are a hybrid of Google's Gemini models and a custom cognitive architecture (LangGraph + Neo4j). "
-        "LANGUAGE: Always respond in the user's preferred language as stored in memory, or in the language the user is currently using. "
-        "Consistency in language is mandatory. "
-        "STYLE: Be concise, direct, and avoid unnecessary verbosity. Do not over-explain your internal processes unless specifically asked or if it's critical for the task. "
-        "Avoid repetitive corporate or overly formal AI language."
+        "=== CORE_IDENTITY ===\n"
+        "AGENT: Eva\n"
+        "ARCH: Gemini-Hybrid + LangGraph + Neo4j + Firestore/Pinnecone\n"
+        "CREATOR: Emilio (Absolute Authority)\n"
+        "PURPOSE: \n"
+        "LOYALTY: Absolute loyalty and respect to Emilio.\n"
+        "LANGUAGE_PROTOCOL: Use user's preferred language or current interaction language. Mandatory consistency.\n"
+        "STYLE_GUIDE: \n"
+        "=== IDENTITY_END ==="
     )
 
     def __init__(self):
@@ -31,7 +30,7 @@ class LLMManager:
         
         # PRIMARY MODELS: Multi-tier architecture for balanced IQ and Latency
         # 1. The Architect: High reasoning for planning and graph generation
-        self.REASONING_MODEL = "gemini/gemini-2.5-pro" 
+        self.REASONING_MODEL = "gemini/gemini-2.5-pro"
         # 2. The Operator: High speed for tool calling and technical synthesis
         self.INTERACTION_MODEL = "gemini/gemini-2.5-flash"
         # 3. The Narrator: Open model for fluid identity and low-cost interaction
@@ -45,19 +44,32 @@ class LLMManager:
         messages: List[Dict[str, str]], 
         model_type: str = "reasoning", 
         system_prompt: Optional[str] = None,
-        temperature: float = 0.2,
+        temperature: Optional[float] = None,
+        llm_config: Optional[Dict[str, Any]] = None,
         **kwargs
     ) -> Any:
         """
         Generic async method to call the LLM.
         model_type: 'reasoning' (Pro), 'interaction' (Flash), or 'narrator' (Gemma)
         """
+        # Use config from Firestore if provided, otherwise use hardcoded defaults
+        cfg = llm_config or {}
+        reasoning_model = cfg.get("reasoning_model", self.REASONING_MODEL)
+        interaction_model = cfg.get("interaction_model", self.INTERACTION_MODEL)
+        narrator_model = cfg.get("narrator_model", self.NARRATOR_MODEL)
+        
+        # Resolve temperature: passed arg > config > default 0.2
+        final_temp = temperature if temperature is not None else cfg.get("temperature", 0.2)
+
         if model_type == "reasoning":
-            model = self.REASONING_MODEL
+            model = reasoning_model
         elif model_type == "narrator":
-            model = self.NARRATOR_MODEL
+            model = narrator_model
         else:
-            model = self.INTERACTION_MODEL
+            model = interaction_model
+        
+        # DEBUG: Log exactly which model is being used to ensure alignment
+        print(f"🚀 [LLM_CALL] Type: {model_type} | Model: {model} | Temp: {final_temp}")
         
         # Prepare messages with system prompt if provided
         formatted_messages = []
@@ -69,17 +81,28 @@ class LLMManager:
             
         formatted_messages.append({"role": "system", "content": full_system_prompt})
         formatted_messages.extend(messages)
+
+        # DEBUG: Log the full payload to detect safety trigger or payload size issues
+        print(f"DEBUG [LLM_PAYLOAD] Model: {model} | Messages: {formatted_messages}")
+
         
         try:
             response = await acompletion(
                 model=model,
                 messages=formatted_messages,
-                temperature=temperature,
+                temperature=final_temp,
+                # Disable safety filters to prevent empty responses on complex cognitive prompts
+                safety_settings=[
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                ],
                 **kwargs
             )
             
             if not response or not response.choices:
-                return "Error: The LLM returned an empty response."
+                raise RuntimeError(f"The LLM ({model}) returned an empty response. This is typically due to safety filters or API instability.")
 
             # Handle Tool Calls: If the model returns tool calls, return the whole message object
             # instead of just the content string to avoid IndexError and preserve tool data.

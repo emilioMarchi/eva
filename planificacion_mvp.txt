@@ -18,30 +18,36 @@ Eva ha evolucionado de un agente autónomo a una **Capa Matriz (OS)**. El agente
 
 ## 🚀 Fase 6: El Córtex Visual y Conciencia Proactiva (En progreso)
 ### 6.1. Visualización 3D (Córtex Visual)
-- [ ] **Endpoint D3**: API para exportar sub-grafos aislados por usuario.
-- [ ] **Visualizador 3D**: Interfaz basada en `3d-force-graph` sincronizada con el WebSocket.
-- [ ] **Foco Cognitivo**: Los nodos en el grafo 3D brillan cuando Eva los consulta en tiempo real.
+- [ ] **Endpoint D3**: API para exportar sub-grafos aislados por usuario (Nodos Públicos + Privados).
+- [ ] **Visualizador 3D**: Interfaz basada en `3d-force-graph` con estética Cyberpunk.
+- [ ] **Foco Cognitivo**: Animación de nodos (pulso/brillo) sincronizada con el pensamiento de Eva.
 
 ### 6.2. Kernel Proactivo (Event-Driven)
-- [ ] **Bus de Eventos**: Permitir que eventos de sistema (timers, file changes, webhooks) disparen el grafo sin intervención humana.
-- [ ] **Identidad Persistente**: Inyección de perfiles de usuario y personalidad dinámica basada en la Matriz de Rasgos.
+- [ ] **Bus de Eventos**: Implementación de interrupciones de sistema que disparan el grafo autónomamente.
+- [ ] **Identidad Persistente**: Inyección profunda de perfiles de usuario y personalidad dinámica.
 
 ---
 
-## 🛠️ Fase 7: Programas y Automatizaciones (EvaOS Matrix)
-### 7.1. Chained Task Engine (El Encolador)
-- [ ] **Secuencias de Tareas**: Capacidad de diseñar y ejecutar grafos de herramientas (ej: Carga -> Búsqueda -> Análisis -> Reporte).
-- [ ] **Gestión de Colas**: Un "Kernel" que ejecute tareas en segundo plano sin bloquear el chat principal.
+## 🛠️ Fase 7: El Núcleo de EvaOS (Kernel y Multitarea)
+### 7.1. EvaSystemKernel (La Matriz)
+- [ ] **System Registry**: Clase Singleton para gestionar el estado global del hardware lógico, procesos y telemetría.
+- [ ] **Process Manager**: Registro de PIDs (Process IDs) para tareas que corren en paralelo al chat.
+- [ ] **Telemetría de Sistema**: Inyección del estado de procesos de fondo en el 'Pulso de Conciencia' de Eva.
 
-### 7.2. Persistencia de "Programas" (Recipes)
-- [ ] **Librería de Rutinas**: Guardar secuencias de tareas en Firestore como "Programas" instalados.
-- [ ] **Auto-Sugerencia de Guardado**: Eva detecta patrones exitosos y ofrece convertirlos en automatizaciones: "¿Quieres que guarde este proceso para repetirlo en el futuro?".
+### 7.2. Multitarea y Daemons de Fondo
+- [ ] **Background Dispatcher**: Capacidad de lanzar herramientas (RAG, análisis, scripts) en hilos asíncronos independientes.
+- [ ] **Cola de Interrupciones**: El sistema puede enviar señales al Agente para reportar finalización de tareas de fondo.
+- [ ] **Monitor de Recursos**: Nodo de control que previene bucles infinitos y gestiona el consumo de tokens.
 
-### 7.3. Directorios Inteligentes (Context Binding)
-- [ ] **Triggers de Carpeta**: Vincular un "Programa" a una carpeta local específica (vía LocalWatcher).
-- [ ] **Automatizaciones Proactivas**: El sistema detecta un archivo nuevo y dispara la rutina vinculada sin intervención humana.
+### 7.3. Capa de Programas (Recipes)
+- [ ] **Scripts Cognitivos**: Guardar secuencias de tareas complejas en Firestore como "Programas" instalables.
+- [ ] **Binding de Directorios**: Vincular rutinas a carpetas (ej: "Todo archivo en /docs se resume automáticamente").
 
 ---
+
+## 🔐 Fase 8: Administración Avanzada y Multi-tenancy
+- [ ] **Panel de Control Admin**: Interfaz para gestionar usuarios, permisos y la Matriz de Personalidad.
+- [ ] **Aislamiento Semántico**: Namespaces en Pinecone para privacidad total de documentos.
 
 ## 🔐 Fase 8: Administración Avanzada y Multi-tenancy
 - [ ] **Panel de Control Admin**: Interfaz para gestionar usuarios, permisos y la Matriz de Personalidad de Eva.

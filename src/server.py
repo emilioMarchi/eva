@@ -7,7 +7,7 @@ import json
 import os
 import uuid
 import base64
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -19,6 +19,7 @@ from src.core.cognitive_context import CognitiveContext
 from src.core.database import db_manager
 from src.core.storage_manager import storage_manager
 from src.core.auth import auth_manager, UserContext
+from src.core.system_kernel import kernel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
 
 app = FastAPI(title="Eva Cognitive Server", version="2.0.0-beta")
@@ -65,6 +66,10 @@ class StateSerializer:
             "messages": serialized_messages,
             "user_name": state.get("user_name", "User"),
             "user_role": state.get("user_role", "USER"),
+            "session_id": state.get("session_id", ""),
+            "background_jobs": state.get("background_jobs", {}),
+            "pending_notifications": state.get("pending_notifications", []),
+            "last_trigger": state.get("last_trigger", "user"),
             "plan": state.get("plan"),
             "context": state.get("context", {}),
             "current_step": state.get("current_step", 0),
@@ -100,6 +105,10 @@ class StateSerializer:
             "messages": messages,
             "user_name": data.get("user_name", "User"),
             "user_role": data.get("user_role", "USER"),
+            "session_id": data.get("session_id", ""),
+            "background_jobs": data.get("background_jobs", {}),
+            "pending_notifications": data.get("pending_notifications", []),
+            "last_trigger": data.get("last_trigger", "user"),
             "plan": data.get("plan"),
             "context": data.get("context", {}),
             "current_step": data.get("current_step", 0),
@@ -107,6 +116,35 @@ class StateSerializer:
             "is_complete": data.get("is_complete", False),
             "cognitive_context": cog_ctx
         }
+
+async def handle_kernel_event(session_id: str, event_msg: Any):
+    """
+    Callback function that the Kernel calls to wake up the agent.
+    Injects a system event into the agent's input queue.
+    """
+    if session_id in ACTIVE_SESSIONS:
+        safe_payload = event_msg
+        if isinstance(event_msg, dict):
+            try:
+                safe_payload = json.dumps(event_msg)
+            except Exception:
+                safe_payload = str(event_msg)
+        print(f"🔔 [Kernel Event] Waking up Eva for session {session_id}: {safe_payload}")
+        session_record = ACTIVE_SESSIONS[session_id]
+        input_queue = session_record["input_queue"]
+        event_entry = {
+            "type": "SYSTEM_INTERRUPT",
+            "payload": safe_payload,
+        }
+        await input_queue.put(event_entry)
+        # Trigger autonomous execution if the loop isn't already running a turn
+        loop_task = session_record.get("loop_task")
+        if loop_task is None or loop_task.done():
+            session_record["loop_task"] = asyncio.create_task(
+                eva_agent_loop(session_id, input_queue, session_record["output_queue"], session_record["user_context"])
+            )
+    else:
+        print(f"⚠️ [Kernel Event] Event received for session {session_id}, but no active loop found.")
 
 class SessionManager:
     """
@@ -150,6 +188,10 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
             "current_step": 0,
             "artifacts": {},
             "is_complete": False,
+            "background_jobs": {},
+            "pending_notifications": [],
+            "last_trigger": "user",
+            "session_id": session_id,
             "cognitive_context": CognitiveContext()
         }
     else:
@@ -159,95 +201,141 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
         state["user_id"] = user_context.uid
         state["user_permissions"] = user_context.permissions
         state["user_profile"] = user_context.preferences
+        state.setdefault("background_jobs", {})
+        state.setdefault("pending_notifications", [])
+        state.setdefault("last_trigger", "user")
+        state["session_id"] = session_id
 
     # Load Personality Configuration from Firestore
     await state["cognitive_context"].load_personality_from_config()
-
+    
     try:
         while True:
-            user_msg = await input_queue.get()
-            if user_msg == "SHUTDOWN":
-                break
+            try:
+                user_msg = await input_queue.get()
+                if user_msg == "SHUTDOWN":
+                    break
 
-            state["messages"].append(HumanMessage(content=user_msg))
-            
-            final_state = None
-            is_thinking = False
-            
-            async for event in eva_graph.astream_events(state, version="v2"):
-                kind = event["event"]
+                if isinstance(user_msg, dict) and user_msg.get("type") == "SYSTEM_INTERRUPT":
+                    payload = user_msg.get("payload", "")
+                    try:
+                        parsed = json.loads(payload)
+                    except Exception:
+                        parsed = payload
+
+                    if isinstance(parsed, dict) and parsed.get("type") == "PROCESS_BATCH":
+                        summaries = []
+                        for evt in parsed.get("events", []):
+                            summaries.append(f"PID {evt.get('pid')}: {evt.get('task_name')} (pending={evt.get('pending')})")
+                        content = "[SYSTEM_EVENT] Kernel completó procesos en lote -> " + "; ".join(summaries)
+                    else:
+                        content = f"[SYSTEM_EVENT] {payload}"
+                    state["last_trigger"] = "system"
+                else:
+                    content = user_msg
+                    state["last_trigger"] = "user"
+
+                state["messages"].append(HumanMessage(content=content))
                 
-                # Narrator: Node transitions
-                if kind == "on_chain_start":
-                    name = event["name"]
-                    if name == "context_retrieval":
-                        await output_queue.put({"type": "status", "node": "memory", "message": "Performing Consciousness Pulse..."})
-                    elif name == "planner":
-                        await output_queue.put({"type": "status", "node": "planner", "message": "Analyzing task and creating plan..."})
-                    elif name == "executor":
-                        await output_queue.put({"type": "status", "node": "executor", "message": "Executing current step..."})
-                    elif name == "reflection":
-                        await output_queue.put({"type": "status", "node": "reflection", "message": "Validating result..."})
-
-                # Proxy: Handle Tool requests to the client
-                if kind == "on_tool_start" and event["name"] == "request_local_file":
-                    tool_input = event["data"].get("input", {})
-                    pattern = tool_input.get("pattern", "")
-                    dest = tool_input.get("destination_folder", "uploads")
-                    await output_queue.put({
-                        "type": "command", 
-                        "action": "find_file", 
-                        "pattern": pattern, 
-                        "destination_folder": dest
-                    })
-
-                # Token Streaming with Robust State-Based Parsing
-                if kind == "on_chat_model_stream":
-                    content = event["data"]["chunk"].content
-                    if content:
-                        # State-based parsing to avoid XML leaks
-                        while content:
-                            if not is_thinking:
-                                if "<thought>" in content:
-                                    parts = content.split("<thought>", 1)
-                                    if parts[0]:
-                                        await output_queue.put({"type": "token", "content": parts[0]})
-                                    is_thinking = True
-                                    content = parts[1]
-                                else:
-                                    # Send as normal token until we hit a tag
-                                    if "</thought>" in content:
-                                        parts = content.split("</thought>", 1)
-                                        await output_queue.put({"type": "token", "content": parts[0]})
-                                        is_thinking = False
-                                        content = parts[1]
+                final_state = None
+                is_thinking = False
+                
+                try:
+                    async for event in eva_graph.astream_events(state, version="v2"):
+                        kind = event["event"]
+                        
+                        if kind == "on_chain_start":
+                            name = event["name"]
+                            if name == "context_retrieval":
+                                await output_queue.put({"type": "status", "node": "memory", "message": "Performing Consciousness Pulse..."})
+                            elif name == "planner":
+                                await output_queue.put({"type": "status", "node": "planner", "message": "Analyzing task and creating plan..."})
+                            elif name == "executor":
+                                await output_queue.put({"type": "status", "node": "executor", "message": "Executing current step..."})
+                            elif name == "reflection":
+                                await output_queue.put({"type": "status", "node": "reflection", "//LSP_FIX": "Validating result..."})
+                                await output_queue.put({"type": "status", "node": "reflection", "message": "Validating result..."})
+                        
+                        if kind == "on_tool_start" and event["name"] == "request_local_file":
+                            tool_input = event["data"].get("input", {})
+                            pattern = tool_input.get("pattern", "")
+                            dest = tool_input.get("destination_folder", "uploads")
+                            await output_queue.put({
+                                "type": "command", 
+                                "action": "find_file", 
+                                "pattern": pattern, 
+                                "destination_folder": dest
+                            })
+                        
+                        if kind == "on_chat_model_stream":
+                            content_chunk = event["data"]["chunk"].content
+                            if content_chunk:
+                                while content_chunk:
+                                    if not is_thinking:
+                                        if "<thought>" in content_chunk:
+                                            parts = content_chunk.split("<thought>", 1)
+                                            if parts[0]:
+                                                await output_queue.put({"type": "token", "content": parts[0]})
+                                            is_thinking = True
+                                            content_chunk = parts[1]
+                                        else:
+                                            if "</thought>" in content_chunk:
+                                                parts = content_// la lógica de parsing se mantiene
+                                                parts = content_chunk.split("</thought>", 1)
+                                                if parts[0]:
+                                                    await output_queue.put({"type": "token", "content": parts[0]})
+                                                is_thinking = False
+                                                content_chunk = parts[1]
+                                            else:
+                                                await output_queue.put({"type": "token", "content": content_chunk})
+                                                content_chunk = ""
                                     else:
-                                        await output_queue.put({"type": "token", "content": content})
-                                        content = ""
-                            else:
-                                if "</thought>" in content:
-                                    parts = content.split("</thought>", 1)
-                                    if parts[0]:
-                                        await output_queue.put({"type": "status", "node": "consciousness", "message": parts[0]})
-                                    is_thinking = False
-                                    content = parts[1]
-                                else:
-                                    await output_queue.put({"type": "status", "node": "consciousness", "message": content})
-                                    content = ""
-                
-                if kind == "on_chain_end" and event["name"] == "LangGraph":
-                    final_state = event["data"]["output"]
+                                        if "</thought>" in content_chunk:
+                                            parts = content_chunk.split("</thought>", 1)
+                                            if parts[0]:
+                                                await output_queue.put({"type": "status", "node": "consciousness", "message": parts[0]})
+                                            is_// la lógica de parsing se mantiene
+                                            is_thinking = False
+                                            content_chunk = parts[1]
+                                        else:
+                                            await output_queue.put({"type": "status", "node": "consciousness", "message": content_chunk})
+                                            content_chunk = ""
+                        
+                        if kind == "on_chain_end" and event["name"] == "LangGraph":
+                            final_state = event["data"]["output"]
 
-            if final_state:
-                state = final_state
-                last_msg = state.get("messages", [])[-1]
-                if last_msg and hasattr(last_msg, "content"):
-                    # Final safety clean: remove any residual tags if the stream cut off
-                    import re
-                    clean_content = re.sub(r'</?thought>', '', last_msg.content, flags=re.DOTALL).strip()
-                    await output_queue.put({"type": "chat", "content": clean_content})
+                    if final_state:
+                        state = final_state
+                        last_msg = state.get("messages", [])[-1]
+                        if last_msg and hasattr(last_msg, "content"):
+                            import re
+                            clean_content = re.sub(r'</?thought>', '', last_msg.content, flags=re.DOTALL).strip()
+                            await output_queue.put({"type": "chat", "content": clean_content})
 
-            await session_manager.save_session(session_id, state)
+                except Exception as e:
+                    print(f"🚨 [Agent Loop] Graph Execution Error: {str(e)}")
+                    await output_queue.put({
+                        "type": "chat", 
+                        "content": "Lo siento, tuve un problema técnico procesando esta solicitud. Por favor, intenta de nuevo o replantea la pregunta."
+                    })
+                    state["plan"] = None
+                    state["current_step"] = 0
+
+                await session_manager.save_session(session_id, state)
+
+            except Exception as e:
+                print(f"❌ [Agent Loop] Critical Failure: {str(e)}")
+                await output_queue.put({"type": "chat", "content": "Error crítico en el núcleo del agente. Reiniciando sesión..."})
+                await asyncio.sleep(1)
+    finally:
+        await session_manager.save_session(session_id, state)
+
+            except Exception as e:
+                print(f"❌ [Agent Loop] Critical Failure: {str(e)}")
+                await output_queue.put({"type": "chat", "content": "Error crítico en el núcleo del agente. Reiniciando sesión..."})
+                await asyncio.sleep(1)
+    finally:
+        await session_manager.save_session(session_id, state)
             
     except Exception as e:
         print(f"❌ Agent Loop Error: {str(e)}")
@@ -344,6 +432,20 @@ async def websocket_endpoint(
         }
 
     try:
+        def format_paragraphs(text: str) -> str:
+            """
+            Simple formatter to ensure paragraphs are separated and lists remain readable
+            before sending to the WebSocket client.
+            """
+            if not isinstance(text, str):
+                return text
+            # Ensure bullet lists have line breaks
+            text = text.replace("* ", "\n* ")
+            text = text.replace("- ", "\n- ")
+            # Collapse multiple blank lines
+            text = '\n'.join([line.rstrip() for line in text.splitlines()])
+            return text.strip()
+
         async def read_from_client():
             while True:
                 data = await websocket.receive_text()
@@ -379,6 +481,9 @@ async def websocket_endpoint(
         async def write_to_client():
             while True:
                 msg = await output_queue.get()
+                # Improve readability for chat outputs
+                if msg.get("type") == "chat" and isinstance(msg.get("content"), str):
+                    msg["content"] = format_paragraphs(msg["content"])
                 await websocket.send_json(msg)
 
         await asyncio.gather(read_from_client(), write_to_client())
@@ -396,4 +501,12 @@ async def health_check():
     return {"status": "online", "agent": "Eva 2.0.0-beta"}
 
 if __name__ == "__main__":
+    # Link the Kernel's event system to the server's wake-up logic
+    kernel.event_callback = handle_kernel_event
+    
+    # Initialize and register all system services in the Kernel
+    import asyncio
+    asyncio.run(kernel.register_services())
+    
+    print("🚀 Eva Server starting with Proactive Kernel Notifications and Service Registry...")
     uvicorn.run(app, host="0.0.0.0", port=8000)
