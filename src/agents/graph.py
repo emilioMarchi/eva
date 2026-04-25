@@ -1,43 +1,47 @@
 from typing import Literal, Any
 from langgraph.graph import StateGraph, START, END
 from src.agents.state import AgentState
-from src.agents.nodes import os_controller_node, planner_node, executor_node, reflection_node, context_retrieval_node, memory_extraction_node, tool_execution_node
+from src.agents.nodes import (
+    os_controller_node, 
+    agent_node, 
+    reflection_node, 
+    context_retrieval_node, 
+    memory_extraction_node, 
+    tool_execution_node
+)
 
-def should_continue(state: AgentState) -> Literal["executor", "end"]:
+def should_continue(state: AgentState) -> Literal["agent", "end"]:
     """
-    Routing function to determine if the agent should continue executing 
-    the plan or finish the task.
+    Controla si el agente debe seguir razonando o si hemos terminado.
     """
     if state.get("is_complete", False):
         return "end"
-    return "executor"
+    return "agent"
 
 def create_eva_graph():
     """
-    Constructs the LangGraph for Eva's reasoning loop.
+    Construye el LangGraph simplificado EvaOS v3.0.
+    Arquitectura ReAct Centralizada.
     """
-    # Initialize the graph with the AgentState
     workflow = StateGraph(AgentState)
 
-    # Add the nodes
+    # 1. Definir Nodos
     workflow.add_node("os_controller", os_controller_node)
     workflow.add_node("context_retrieval", context_retrieval_node)
-    workflow.add_node("planner", planner_node)
-    workflow.add_node("executor", executor_node)
+    workflow.add_node("agent", agent_node)
+    workflow.add_node("tools", tool_execution_node)
     workflow.add_node("reflection", reflection_node)
     workflow.add_node("memory_extraction", memory_extraction_node)
-    workflow.add_node("tools", tool_execution_node)
 
-    # Define the edges
+    # 2. Definir Conexiones (Edges)
+    # Inicio -> Kernel -> Memoria -> Agente
     workflow.add_edge(START, "os_controller")
     workflow.add_edge("os_controller", "context_retrieval")
-    workflow.add_edge("context_retrieval", "planner")
-    workflow.add_edge("planner", "executor")
-    workflow.add_edge("executor", "reflection")
+    workflow.add_edge("context_retrieval", "agent")
 
-    # Add conditional edge for tool calling
+    # Ciclo de Herramientas: Agente decide si usa herramientas o va a reflexión
     workflow.add_conditional_edges(
-        "executor",
+        "agent",
         lambda state: "tools" if hasattr(state["messages"][-1], "tool_calls") and state["messages"][-1].tool_calls else "reflection",
         {
             "tools": "tools",
@@ -45,24 +49,23 @@ def create_eva_graph():
         }
     )
 
-    # Add edge from tools back to executor to process the result
-    workflow.add_edge("tools", "executor")
+    # Las herramientas siempre vuelven al agente para procesar la data
+    workflow.add_edge("tools", "agent")
 
-    # Add conditional edge from reflection
+    # Reflexión decide si el ciclo termina o requiere más razonamiento
     workflow.add_conditional_edges(
         "reflection",
         should_continue,
         {
-            "executor": "executor",
-            "end": "memory_extraction"
+            "agent": "agent",
+            "end": "memory_extraction" # Antes de terminar, extraemos memoria
         }
     )
 
-    # Final step: extract memory before ending
+    # Extracción de memoria va al final
     workflow.add_edge("memory_extraction", END)
 
-    # Compile the graph
     return workflow.compile()
 
-# Global instance of the compiled graph
+# Instancia global compilada
 eva_graph = create_eva_graph()

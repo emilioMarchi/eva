@@ -156,12 +156,23 @@ class GraphMemory:
                         results.append(snippet)
                 except Exception as e:
                     print(f"❌ Retrieval Error: {str(e)}")
+        
+        # Deduplicate results to prevent prompt saturation
+        unique_results = []
+        seen = set()
+        for r in results:
+            # We consider a result duplicate if the entity name and description are the same
+            # We strip the Importance value for the check to avoid duplicates that only differ in weight
+            normalized = re.sub(r' \(Importancia: \d+\)', '', r)
+            if normalized not in seen:
+                unique_results.append(r)
+                seen.add(normalized)
 
-        if not results:
+        if not unique_results:
             return "No specific relational context found."
-
+        
         header = f"Relational context for {user_name}:"
-        return header + "\n" + "\n".join(results[: params["limit"]])
+        return header + "\n" + "\n".join(unique_results[: params["limit"]])
 
 # Global instance
 graph_memory = GraphMemory()

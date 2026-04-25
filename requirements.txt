@@ -26,4 +26,4 @@ python-dotenv
 colorama
 thefuzz
 watchdog
-pytz
+pytzl

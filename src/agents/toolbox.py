@@ -135,11 +135,11 @@ class Toolbox:
             specs.append(tool.get_spec())
         return specs
 
-    def get_for_kernel(self) -> Dict[str, Callable]:
+    def get_for_kernel(self) -> Dict[str, 'Tool']:
         """
-        Devuelve el mapa de funciones para el Kernel.
+        Devuelve el mapa de objetos Tool para el Kernel.
         """
-        return {tool.name: tool.execute for tool in self._tools.values()}
+        return {tool.name: tool for tool in self._tools.values()}
 
     def get_service_names(self) -> List[str]:
         """Devuelve los nombres de todas las herramientas."""

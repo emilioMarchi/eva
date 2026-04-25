@@ -20,9 +20,10 @@ class EmbeddingManager:
         
         self.client = genai.Client(api_key=api_key)
 
-    async def generate_embedding(self, text: str) -> List[float]:
+    async def generate_embedding(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> List[float]:
         """
         Generates a vector embedding for the given text using the new Google GenAI SDK.
+        Allows specifying task_type (e.g., RETRIEVAL_QUERY, RETRIEVAL_DOCUMENT) for better precision.
         """
         try:
             # Use the new client.models.embed_content syntax
@@ -30,7 +31,7 @@ class EmbeddingManager:
                 model=self.model,
                 contents=text,
                 config={
-                    "task_type": "RETRIEVAL_DOCUMENT",
+                    "task_type": task_type,
                     "output_dimensionality": 1024
                 }
             )

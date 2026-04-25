@@ -8,7 +8,7 @@ class KnowledgeTools:
     """
 
     @staticmethod
-    async def search_knowledge(query: str, session_id: str, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+    async def search_knowledge(query: str, session_id: Optional[str] = None, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Delegates a semantic retrieval task to the System Kernel so it can run in the background.
         Returns immediately with a PID so the agent can keep the chat responsive.
@@ -39,6 +39,8 @@ class KnowledgeTools:
                 }
 
         task_label = f"search_knowledge:{query[:24]}" if query else "search_knowledge"
+        if not session_id:
+            return {"success": False, "error": "session_id is required for search_knowledge but was not provided by the Kernel."}
         pid = kernel.spawn_process(session_id, task_label, rag_task, user_role=user_role, user_id=user_id)
 
         return {
@@ -50,9 +52,9 @@ class KnowledgeTools:
         }
 
     @staticmethod
-    async def retrieve_relational_memory(query: str, session_id: str, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
-        from src.memory.graph_memory import graph_memory
-        context = await graph_memory.retrieve_context(query, user_name="User", user_id=user_id, user_role=user_role)
+    async def retrieve_relational_memory(query: str, session_id: Optional[str] = None, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+        from src.memory.cognitive_graph import cognitive_graph
+        context = await cognitive_graph.query_memory(query, user_id=user_id or "unknown")
         return {
             "success": True,
             "status": "SUCCESS",

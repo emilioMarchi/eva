@@ -42,41 +42,43 @@ class TextProcessor:
 
     async def analyze_document_full(self, text: str) -> Dict[str, Any]:
         """
-        Optimized semantic analysis: Extracts document essence and chunk enrichment 
-        in a single (or minimized) LLM call to economize tokens and time.
+        Análisis semántico optimizado: Extrae la esencia global y el enriquecimiento de fragmentos.
+        Usa el modelo de razonamiento (Pro) para asegurar máxima calidad y consistencia de idioma.
         """
         chunks = self.chunk_text(text)
-        
-        # Prepare a formatted string of chunks for the LLM
-        chunks_formatted = "\n".join([f"Chunk {i}: {c}" for i, c in enumerate(chunks)])
+        chunks_formatted = "\n".join([f"Fragmento {i}: {c}" for i, c in enumerate(chunks)])
         
         system_prompt = (
-            "You are a high-efficiency semantic analyzer. Your goal is to process a document "
-            "and extract its global essence AND a detailed analysis of its chunks in ONE response.\n\n"
-            "Return ONLY a JSON object with this structure:\n"
+            "Eres un analista semántico de alta precisión. Tu objetivo es procesar un documento "
+            "y extraer su esencia global Y un análisis detallado de sus fragmentos en una sola respuesta.\n\n"
+            "REGLAS CRÍTICAS:\n"
+            "1. El idioma de salida (resumen y keywords) DEBE SER EL MISMO que el idioma del documento original.\n"
+            "2. Si el documento está en Español, responde en Español.\n\n"
+            "Devuelve ÚNICAMENTE un objeto JSON con esta estructura:\n"
             "{\n"
             "  \"document_essence\": {\n"
-            "    \"summary\": \"Global summary of the whole document\",\n"
-            "    \"keywords\": [\"global_kw1\", \"global_kw2\"],\n"
-            "    \"entities\": [\"global_ent1\", \"global_ent2\"]\n"
+            "    \"summary\": \"Resumen global detallado de todo el documento\",\n"
+            "    \"keywords\": [\"keyword1\", \"keyword2\"],\n"
+            "    \"entities\": [\"entidad1\", \"entidad2\"]\n"
             "  },\n"
             "  \"chunks\": [\n"
             "    {\n"
             "      \"index\": 0,\n"
             "      \"keywords\": [\"kw1\", \"kw2\"],\n"
             "      \"entities\": [\"ent1\"],\n"
-            "      \"summary\": \"Short summary of this chunk\"\n"
+            "      \"summary\": \"Resumen corto de este fragmento\"\n"
             "    }, ...\n"
             "  ]\n"
             "}"
         )
         
-        messages = [{"role": "user", "content": f"Document Content:\n\n{chunks_formatted}"}]
+        messages = [{"role": "user", "content": f"Contenido del Documento:\n\n{chunks_formatted}"}]
         
         try:
+            # Usamos el modelo de razonamiento (Pro) para la indexación
             response = await llm_manager.call_llm(
                 messages=messages,
-                model_type="interaction",
+                model_type="reasoning",
                 system_prompt=system_prompt
             )
             

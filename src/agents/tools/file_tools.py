@@ -40,13 +40,79 @@ class FileManagementTools:
         return entry
 
     @staticmethod
-    async def upload_document(local_path: str, destination_folder: str, session_id: str, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+    def _find_best_local_match(target: str) -> Optional[tuple[str, float]]:
         """
-        Delegates the file upload and ingestion to the System Kernel as a background process.
+        Busca el archivo más parecido en el directorio local usando coincidencia difusa.
+        Retorna (ruta_relativa, ratio_de_confianza).
+        """
+        import difflib
+        
+        # Obtener lista de archivos (excluyendo carpetas ignoradas)
+        all_files = []
+        ignore_dirs = {'.git', '.venv', '__pycache__', '.pytest_cache', 'temp_downloads', 'node_modules', '.gemini'}
+        
+        for root, dirs, files in os.walk(FileManagementTools.SAFE_ROOT):
+            # Evitar carpetas ignoradas
+            dirs[:] = [d for d in dirs if d not in ignore_dirs]
+            for f in files:
+                rel_path = os.path.relpath(os.path.join(root, f), FileManagementTools.SAFE_ROOT)
+                # Normalizamos a forward slashes para consistencia
+                all_files.append(rel_path.replace("\\", "/"))
+
+        if not all_files:
+            return None
+
+        # 1. Intentar coincidencia exacta (o por nombre de archivo directo)
+        target_norm = target.replace("\\", "/").lower()
+        for f in all_files:
+            if f.lower() == target_norm or os.path.basename(f).lower() == target_norm:
+                return f, 1.0
+
+        # 2. Coincidencia difusa usando difflib
+        # Probamos primero con el nombre base para favorecer nombres coloquiales
+        file_names = {os.path.basename(f): f for f in all_files}
+        matches = difflib.get_close_matches(os.path.basename(target), list(file_names.keys()), n=1, cutoff=0.3)
+        
+        if matches:
+            best_filename = matches[0]
+            best_full_path = file_names[best_filename]
+            ratio = difflib.SequenceMatcher(None, target_norm, best_filename.lower()).ratio()
+            return best_full_path, ratio
+        
+        return None
+
+    @staticmethod
+    async def upload_document(local_path: str, destination_folder: str = "uploads", session_id: str = "", user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Sube un documento. Si el nombre no es exacto, busca el mejor match localmente.
         """
         try:
+            # 1. Buscar el mejor match local
+            match_data = FileManagementTools._find_best_local_match(local_path)
+            if not match_data:
+                return {"success": False, "error": f"No se encontró ningún archivo similar a '{local_path}' en el directorio del proyecto."}
+
+            best_match, ratio = match_data
+            
+            # 2. Lógica de confirmación según confianza
+            if ratio < 0.6:
+                return {
+                    "success": True, 
+                    "status": "NOT_FOUND",
+                    "message": f"No pude encontrar el archivo '{local_path}'. Lo más parecido que vi fue '{best_match}', pero no estoy segura. ¿Podrías confirmar el nombre?"
+                }
+            
+            if ratio < 0.9:
+                return {
+                    "success": True, 
+                    "status": "CONFIRMATION_REQUIRED",
+                    "suggested_file": best_match,
+                    "message": f"No encontré exactamente '{local_path}', pero encontré '{best_match}'. ¿Es este el archivo que quieres subir?"
+                }
+
+            # 3. Alta confianza o match exacto -> Proceder con la subida
             # Security: Validate path before delegating
-            safe_local_path = FileManagementTools._validate_safe_path(local_path)
+            safe_local_path = FileManagementTools._validate_safe_path(best_match)
             
             # Define the actual work to be done by the Kernel
             async def upload_task():

@@ -94,7 +94,7 @@ class AuthManager:
             
             # Fallback if Firestore doc is missing
             return UserContext(
-                uid="admin_root",
+                uid="emilio",
                 name="Emilio",
                 role="ADMIN",
                 permissions=["can_read", "can_write", "can_manage_system"],

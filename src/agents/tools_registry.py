@@ -45,6 +45,7 @@ def register_all_tools():
         "set_llm_config": (ct.set_llm_config, "Overrides LLM model names or temperature for the session.", "system"),
         "simulate_heavy_task": (ct.simulate_heavy_task, "Delegates a 60-second simulation task to the System Kernel as a background process.", "all"),
         "get_system_processes": (ct.get_system_processes, "Retrieves the current state of all processes managed by the System Kernel.", "all"),
+        "list_available_tools": (ct.list_available_tools, "Lists all tools available to the agent, including their descriptions and required permissions.", "all"),
     }
     for name, (func, desc, access) in context_tools.items():
         tb.register(Tool(name=name, func=func, description=desc, access=access))

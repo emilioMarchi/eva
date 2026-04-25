@@ -1,6 +1,6 @@
 import os
 from typing import List, Dict, Any, Optional
-from litellm import acompletion
+from litellm import acompletion, completion_cost
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -102,7 +102,21 @@ class LLMManager:
             )
             
             if not response or not response.choices:
-                raise RuntimeError(f"The LLM ({model}) returned an empty response. This is typically due to safety filters or API instability.")
+                # Introspección del objeto response para depurar bloqueos
+                finish_reason = "UNKNOWN"
+                if response and hasattr(response, 'choices') and len(response.choices) > 0:
+                    finish_reason = getattr(response.choices[0], 'finish_reason', 'NONE')
+                
+                print(f"❌ [LLM_ERROR] Empty response from {model}. Finish Reason: {finish_reason}")
+                raise RuntimeError(f"The LLM ({model}) returned an empty response. Finish Reason: {finish_reason}. This is typically due to safety filters (SAFETY) or API instability.")
+
+            # Token usage tracking
+            usage = getattr(response, 'usage', None)
+            if usage:
+                prompt_tokens = getattr(usage, 'prompt_tokens', 0)
+                completion_tokens = getattr(usage, 'completion_tokens', 0)
+                total_tokens = getattr(usage, 'total_tokens', 0)
+                print(f"📊 [TOKENS] Model: {model} | Prompt: {prompt_tokens} | Completion: {completion_tokens} | Total: {total_tokens}")
 
             # Handle Tool Calls: If the model returns tool calls, return the whole message object
             # instead of just the content string to avoid IndexError and preserve tool data.

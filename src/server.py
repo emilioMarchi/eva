@@ -15,6 +15,7 @@ import uvicorn
 # Project imports
 from src.agents.graph import eva_graph
 from src.agents.state import AgentState
+from src.agents.nodes import memory_extraction_node
 from src.core.cognitive_context import CognitiveContext
 from src.core.database import db_manager
 from src.core.storage_manager import storage_manager
@@ -84,7 +85,7 @@ class StateSerializer:
         messages = []
         for m in data.get("messages", []):
             m_type = m.get("type")
-            content = m.get("content", "")
+            content = m.get("content") or ""
             if m_type == "AIMessage":
                 msg = AIMessage(content=content)
                 if "tool_calls" in m:
@@ -137,9 +138,11 @@ async def handle_kernel_event(session_id: str, event_msg: Any):
             "payload": safe_payload,
         }
         await input_queue.put(event_entry)
+        
         # Trigger autonomous execution if the loop isn't already running a turn
         loop_task = session_record.get("loop_task")
         if loop_task is None or loop_task.done():
+            # Ensure only one loop is ever created per session to prevent event loop saturation
             session_record["loop_task"] = asyncio.create_task(
                 eva_agent_loop(session_id, input_queue, session_record["output_queue"], session_record["user_context"])
             )
@@ -212,7 +215,9 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
     try:
         while True:
             try:
-                user_msg = await input_queue.get()
+                # Add a timeout to prevent the loop from hanging indefinitely 
+                # and allow it to check for shutdown or other signals
+                user_msg = await asyncio.wait_for(input_queue.get(), timeout=3600)
                 if user_msg == "SHUTDOWN":
                     break
 
@@ -280,7 +285,6 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
                                             content_chunk = parts[1]
                                         else:
                                             if "</thought>" in content_chunk:
-                                                parts = content_// la lógica de parsing se mantiene
                                                 parts = content_chunk.split("</thought>", 1)
                                                 if parts[0]:
                                                     await output_queue.put({"type": "token", "content": parts[0]})
@@ -294,7 +298,6 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
                                             parts = content_chunk.split("</thought>", 1)
                                             if parts[0]:
                                                 await output_queue.put({"type": "status", "node": "consciousness", "message": parts[0]})
-                                            is_// la lógica de parsing se mantiene
                                             is_thinking = False
                                             content_chunk = parts[1]
                                         else:
@@ -303,13 +306,17 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
                         
                         if kind == "on_chain_end" and event["name"] == "LangGraph":
                             final_state = event["data"]["output"]
+                            # Trigger background memory extraction after the graph finishes
+                            # This ensures the user gets the response immediately while Eva learns in the background
+                            asyncio.create_task(memory_extraction_node(final_state))
 
                     if final_state:
                         state = final_state
                         last_msg = state.get("messages", [])[-1]
                         if last_msg and hasattr(last_msg, "content"):
                             import re
-                            clean_content = re.sub(r'</?thought>', '', last_msg.content, flags=re.DOTALL).strip()
+                            msg_content = last_msg.content or ""
+                            clean_content = re.sub(r'</?thought>', '', msg_content, flags=re.DOTALL).strip()
                             await output_queue.put({"type": "chat", "content": clean_content})
 
                 except Exception as e:
@@ -324,21 +331,11 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
                 await session_manager.save_session(session_id, state)
 
             except Exception as e:
-                print(f"❌ [Agent Loop] Critical Failure: {str(e)}")
-                await output_queue.put({"type": "chat", "content": "Error crítico en el núcleo del agente. Reiniciando sesión..."})
-                await asyncio.sleep(1)
-    finally:
-        await session_manager.save_session(session_id, state)
-
-            except Exception as e:
-                print(f"❌ [Agent Loop] Critical Failure: {str(e)}")
-                await output_queue.put({"type": "chat", "content": "Error crítico en el núcleo del agente. Reiniciando sesión..."})
-                await asyncio.sleep(1)
-    finally:
-        await session_manager.save_session(session_id, state)
-            
+                print(f"❌ [Agent Loop] Error procesando mensaje: {str(e)}")
+                await output_queue.put({"type": "chat", "content": "Hubo un error al procesar tu mensaje."})
+                
     except Exception as e:
-        print(f"❌ Agent Loop Error: {str(e)}")
+        print(f"❌ Agent Loop Error Crítico: {str(e)}")
     finally:
         await session_manager.save_session(session_id, state)
 
@@ -505,7 +502,6 @@ if __name__ == "__main__":
     kernel.event_callback = handle_kernel_event
     
     # Initialize and register all system services in the Kernel
-    import asyncio
     asyncio.run(kernel.register_services())
     
     print("🚀 Eva Server starting with Proactive Kernel Notifications and Service Registry...")

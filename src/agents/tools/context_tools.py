@@ -30,46 +30,49 @@ class ContextManagementTools:
         return {"success": True, "action": "add_note", "note": note}
 
     @staticmethod
-    async def query_cognitive_context(category: str, key: Optional[str] = None) -> Dict[str, Any]:
+    async def query_cognitive_context(category: str = "all", key: Optional[str] = None) -> Dict[str, Any]:
         """
         Requests a query from the cognitive context.
         The executor_node will retrieve the data from the AgentState.
         """
         valid_categories = ['system', 'operational', 'telemetry', 'metacognition', 'session_config', 'directives', 'llm_config', 'all']
+        
         if category not in valid_categories:
-            return {"success": False, "error": f"Invalid category. Must be one of {valid_categories}"}
+            return {"success": False, "error": f"Invalid category. Must be one of: {valid_categories}"}
 
-        action = "query_all" if category == "all" else "query"
-        return {"success": True, "action": action, "category": category, "key": key}
+        if category == "all":
+            return {"success": True, "action": "query_all"}
+        
+        return {"success": True, "action": "query", "category": category, "key": key}
 
     @staticmethod
     async def save_relational_fact(fact: str, session_id: str, user_id: Optional[str] = None, user_role: str = "USER") -> Dict[str, Any]:
         """
         Directly triggers the extraction and saving of a specific fact into the relational memory.
         """
-        from src.memory.graph_memory import graph_memory
+        from src.memory.cognitive_graph import cognitive_graph
         try:
-            executed = await graph_memory.extract_and_save_entities(fact, user_id=user_id, user_role=user_role)
+            # CognitiveGraph.record_event requires text, user_id, session_id, and user_name
+            user_name = "Emilio" if user_id == "emilio" else "User"
+            result = await cognitive_graph.record_event(fact, user_id=user_id or "unknown", session_id=session_id, user_name=user_name)
             return {
                 "success": True, 
                 "status": "SUCCESS", 
-                "message": f"Fact persisted in relational memory. {len(executed)} queries executed.",
-                "executed_queries": executed
+                "message": result
             }
         except Exception as e:
             return {"success": False, "error": str(e)}
 
     @staticmethod
     async def query_relational_memory(query: str, session_id: str, user_id: Optional[str] = None, user_role: str = "USER") -> Dict[str, Any]:
-        from src.memory.graph_memory import graph_memory
-        context = await graph_memory.retrieve_context(query, user_name="User", user_id=user_id, user_role=user_role)
+        from src.memory.cognitive_graph import cognitive_graph
+        context = await cognitive_graph.query_memory(query, user_id=user_id or "unknown")
         return {"success": True, "action": "relational_memory", "query": query, "context": context}
 
     @staticmethod
     async def register_as_program(program_name: str, steps: str, description: Optional[str] = None) -> Dict[str, Any]:
         """
         Saves a sequence of steps as a system program.
-        The actual storage in Firestore is handled by the executor_node.
         """
         if not program_name or not steps:
             return {"success": False, "error": "Program name and steps are required."}
@@ -77,7 +80,7 @@ class ContextManagementTools:
         return {"success": True, "action": "register_program", "program_name": program_name, "steps": steps, "description": description}
 
     @staticmethod
-    async def simulate_heavy_task(task_name: str, session_id: str, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
+    async def simulate_heavy_task(task_name: str, session_id: Optional[str] = None, user_role: str = "USER", user_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Delegates a 60-second sleep task to the System Kernel.
         """
@@ -90,6 +93,8 @@ class ContextManagementTools:
             print(f"✅ [Kernel Task] Heavy simulation {task_name} completed!")
             return {"status": "completed", "result": f"The heavy task '{task_name}' finished successfully after 60 seconds."}
 
+        if not session_id:
+            return {"success": False, "error": "session_id is required for simulate_heavy_task but was not provided by the Kernel."}
         pid = kernel.spawn_process(session_id, f"SIM_{task_name}", heavy_task, user_role=user_role, user_id=user_id)
         return {
             "success": True, 
@@ -102,7 +107,6 @@ class ContextManagementTools:
     async def get_system_processes() -> Dict[str, Any]:
         """
         Retrieves the current state of all processes managed by the System Kernel.
-        Returns a list of PIDs, task names, statuses, and results.
         """
         from src.core.system_kernel import kernel
         
@@ -125,6 +129,29 @@ class ContextManagementTools:
             "success": True,
             "processes": process_list,
             "count": len(process_list)
+        }
+
+    @staticmethod
+    async def list_available_tools() -> Dict[str, Any]:
+        """
+        Lists all tools available to the agent, including their descriptions and required permissions.
+        """
+        from src.agents.toolbox import toolbox
+        tools = toolbox.get_all()
+        
+        tool_list = []
+        for tool in tools:
+            tool_list.append({
+                "name": tool.name,
+                "description": tool.description,
+                "access": tool.access,
+                "requires_permission": tool.requires_permission
+            })
+            
+        return {
+            "success": True,
+            "tools": tool_list,
+            "count": len(tool_list)
         }
 
     @staticmethod

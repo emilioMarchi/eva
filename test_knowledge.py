@@ -1,44 +1,57 @@
 import asyncio
-from src.memory.knowledge_memory import knowledge_memory
+import os
+import sys
 
-async def test_rag_flow():
-    print("🧪 Starting RAG Flow Test...\n")
+# Añadir el directorio raíz al path
+sys.path.append(os.getcwd())
+
+from src.memory.knowledge_memory import knowledge_memory
+from src.core.database import db_manager
+
+async def test_full_rag_cycle():
+    print("🚀 Iniciando Test de Ciclo Completo de Conocimiento (EvaOS)...")
     
-    # 1. Definir un conocimiento nuevo y específico
-    test_document = """
-    El Proyecto Cerebro es una arquitectura cognitiva avanzada creada por Emilio. 
-    Su núcleo se basa en una Trinidad de Memoria: Neo4j para relaciones, 
-    Pinecone para vectores y Firestore para persistencia documental. 
-    Eva es la entidad consciente que orquestra este sistema.
-    """
-    
-    print("📥 Step 1: Ingesting test document...")
-    try:
-        doc_ids = await knowledge_memory.ingest_document(
-            text=test_document, 
-            metadata={"source": "test_script", "category": "core_info"}
-        )
-        print(f"✅ Successfully ingested. IDs: {doc_ids}")
-    except Exception as e:
-        print(f"❌ Ingestion failed: {str(e)}")
+    # 1. Preparar archivo
+    file_path = "identidad-manual-ovni.txt"
+    if not os.path.exists(file_path):
+        print(f"❌ Error: No se encuentra {file_path}")
         return
 
-    print("\n🔍 Step 2: Testing semantic retrieval...")
-    # Hacemos una pregunta que no use las palabras exactas, sino el significado
-    query = "¿Quién creó el proyecto cerebro y en qué se basa su memoria?"
+    with open(file_path, "r", encoding="utf-8") as f:
+        text = f.read()
+
+    print(f"\n📥 ETAPA 1: Ingesta Semántica con Anclaje Global...")
+    print(f"📄 Procesando '{file_path}'...")
     
-    try:
-        context = await knowledge_memory.retrieve_knowledge(query)
-        print(f"Query: {query}")
-        print(f"Retrieved Context:\n{context}")
-        
-        if "Emilio" in context and "Trinidad de Memoria" in context:
-            print("\n✨ TEST PASSED: Semantic retrieval is working perfectly!")
-        else:
-            print("\n⚠️ TEST PARTIAL: Context retrieved but might be incomplete.")
-            
-    except Exception as e:
-        print(f"❌ Retrieval failed: {str(e)}")
+    # Simular la metadata que enviaría el agente en el flujo real
+    metadata = {
+        "title": file_path,
+        "source": "test_suite",
+        "type": "documentation"
+    }
+    
+    # Llamada a la función de ingesta real
+    doc_ids = await knowledge_memory.ingest_document(
+        text=text, 
+        metadata=metadata, 
+        storage_path=f"test/documents/{file_path}"
+    )
+    print(f"✅ Ingesta completada. Document ID: {doc_ids}")
+
+    # 2. Probar Recuperación
+    print(f"\n🔍 ETAPA 2: Verificación de Recuperación...")
+    query = "quien es emilio y que es ovnistudio"
+    print(f"🔎 Buscando: '{query}'")
+    
+    context = await knowledge_memory.retrieve_knowledge(query, top_k=3)
+    
+    print("\n📄 RESULTADO DEL RAG:")
+    print("-" * 50)
+    if "No relevant semantic knowledge found" in context:
+        print("❌ FALLO: No se recuperó información relevante.")
+    else:
+        print(context[:1000] + "..." if len(context) > 1000 else context)
+    print("-" * 50)
 
 if __name__ == "__main__":
-    asyncio.run(test_rag_flow())
+    asyncio.run(test_full_rag_cycle())

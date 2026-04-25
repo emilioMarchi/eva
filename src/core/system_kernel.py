@@ -118,7 +118,7 @@ class EvaSystemKernel:
                 "session_id": session_id,
             }
             
-        if service_name in self.OPERATIONAL_SERVICES and "can_write" not in permissions:
+        if service_name in self.OPERATIONAL_SERVICES and user_role != "ADMIN" and "can_write" not in permissions:
             logger.warning(f"🚨 [SECURITY] Blocked operational service {service_name} for user without 'can_write' permission")
             return {
                 "success": False,
@@ -130,11 +130,13 @@ class EvaSystemKernel:
             }
 
         try:
-            service_func = self.service_registry[service_name]
+            tool = self.service_registry[service_name]
 
+            # Inspect the underlying function's signature, not the Tool.execute wrapper
             try:
-                sig = inspect.signature(service_func)
-                if "session_id" in sig.parameters and "session_id" not in call_args:
+                sig = inspect.signature(tool.func)
+                # Force injection of session_id if the actual implementation requires it
+                if "session_id" in sig.parameters:
                     call_args["session_id"] = session_id
                 if "user_role" in sig.parameters and "user_role" not in call_args:
                     call_args["user_role"] = user_role
@@ -143,8 +145,8 @@ class EvaSystemKernel:
             except (ValueError, TypeError):
                 pass
 
-            # The Kernel executes the service on behalf of the agent
-            result = await service_func(**call_args)
+            # Execute via the Tool wrapper
+            result = await tool.execute(**call_args)
 
             result_status = "SUCCESS"
             pid = None

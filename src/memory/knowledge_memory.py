@@ -99,19 +99,24 @@ class KnowledgeMemory:
 
         chunks_text = text_processor.chunk_text(text)
         
+        # Obtenemos keywords globales para anclaje
+        global_keywords = doc_essence.get("keywords", [])
+        
         for i, chunk_text in enumerate(chunks_text):
             chunk_id = f"{doc_id}_chunk_{i}"
             
-            # Obtener metadata ya generada por el LLM en la llamada única
-            # Buscamos el meta por índice, si no existe usamos fallback
             meta_chunk = next((c for c in enriched_chunks_meta if c.get("index") == i), {})
             
             keywords = meta_chunk.get("keywords", [])
             entities = meta_chunk.get("entities", [])
             summary = meta_chunk.get("summary", "")
 
-            # Vectorización compuesta
-            composite_text = f"K: {', '.join(keywords)} | E: {', '.join(entities)} | T: {chunk_text}"
+            # ANCLAJE GLOBAL: Combinamos keywords locales con las globales del documento
+            # Esto evita que fragmentos específicos se vuelvan 'invisibles' a búsquedas generales
+            combined_keywords = list(set(keywords + global_keywords))
+
+            # Vectorización compuesta mejorada
+            composite_text = f"Contexto: {', '.join(combined_keywords)} | Entidades: {', '.join(entities)} | Contenido: {chunk_text}"
             chunk_vector = await embedding_manager.generate_embedding(composite_text)
 
             # Guardar Fragmento en Firestore
@@ -156,8 +161,8 @@ class KnowledgeMemory:
         """
         print(f"\n🔍 [RAG LOG] Starting Two-Stage Retrieval for: '{query}'")
         
-        # 1. Vectorizar la consulta
-        query_vector = await embedding_manager.generate_embedding(query)
+        # 1. Vectorizar la consulta usando el tipo de tarea RETRIEVAL_QUERY para máxima precisión
+        query_vector = await embedding_manager.generate_embedding(query, task_type="RETRIEVAL_QUERY")
 
         # 2. Obtener clientes
         pinecone_client = await db_manager.get_pinecone_client()
@@ -175,9 +180,9 @@ class KnowledgeMemory:
 
         relevant_doc_ids = []
         if doc_results.matches:
-            # Dynamic Threshold: Use the max of (fixed threshold, top_score * 0.8)
+            # Dynamic Threshold: Use a more flexible factor (0.65) to prevent high-score noise from blocking other relevant docs
             top_doc_score = doc_results.matches[0]['score']
-            dynamic_doc_threshold = max(doc_threshold, top_doc_score * 0.8)
+            dynamic_doc_threshold = max(doc_threshold, top_doc_score * 0.65)
             print(f"   📈 Top doc score: {top_doc_score:.4f} | Dynamic Threshold: {dynamic_doc_threshold:.4f}")
 
             for match in doc_results.matches:
