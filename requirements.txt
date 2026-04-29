@@ -13,7 +13,8 @@ google-generativeai
 # Database & Memory
 firebase-admin
 neo4j
-pinecone-client
+# Pinecone: quedarse en 5.x evita el layout del SDK 8.x (imports rotos en algunos entornos).
+pinecone>=5.4.2,<6
 
 # Security & Auth
 bcrypt
@@ -26,4 +27,8 @@ python-dotenv
 colorama
 thefuzz
 watchdog
-pytzl
+pytz
+
+# Cliente: entrada por micrófono (/voice)
+sounddevice
+numpy

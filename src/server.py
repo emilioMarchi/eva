@@ -21,6 +21,7 @@ from src.core.database import db_manager
 from src.core.storage_manager import storage_manager
 from src.core.auth import auth_manager, UserContext
 from src.core.system_kernel import kernel
+from src.services.speech_service import transcribe_audio_bytes
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage
 
 app = FastAPI(title="Eva Cognitive Server", version="2.0.0-beta")
@@ -316,7 +317,8 @@ async def eva_agent_loop(session_id: str, input_queue: asyncio.Queue, output_que
                         if last_msg and hasattr(last_msg, "content"):
                             import re
                             msg_content = last_msg.content or ""
-                            clean_content = re.sub(r'</?thought>', '', msg_content, flags=re.DOTALL).strip()
+                            clean_content = re.sub(r'<thought>.*?</thought>', '', msg_content, flags=re.DOTALL | re.IGNORECASE)
+                            clean_content = re.sub(r'(?im)^\s*(thought|pensamiento)\s*:\s*.*$', '', clean_content).strip()
                             await output_queue.put({"type": "chat", "content": clean_content})
 
                 except Exception as e:
@@ -472,6 +474,36 @@ async def websocket_endpoint(
                         await input_queue.put(f"SYSTEM NOTIFICATION: A local file was {event}: {path}. You may want to request an upload if this is relevant to your current task.")
                     elif msg.get("type") == "command":
                         await input_queue.put(f"[COMMAND: {msg.get('action')}] {msg.get('content', '')}")
+                    elif msg.get("type") == "audio":
+                        content_b64 = msg.get("content", "")
+                        mime_hint = msg.get("mime_type") or msg.get("format")
+                        try:
+                            raw = base64.b64decode(content_b64)
+                            await websocket.send_json({
+                                "type": "status",
+                                "node": "speech",
+                                "message": "Transcribiendo audio…",
+                            })
+                            text = await asyncio.to_thread(
+                                transcribe_audio_bytes, raw, mime_hint
+                            )
+                            if text:
+                                await websocket.send_json({
+                                    "type": "transcription",
+                                    "content": text,
+                                })
+                                await input_queue.put(text)
+                            else:
+                                await websocket.send_json({
+                                    "type": "chat",
+                                    "content": "No se detectó habla en el audio. Prueba de nuevo con más volumen o duración.",
+                                })
+                        except Exception as e:
+                            print(f"❌ Error processing audio: {str(e)}")
+                            await websocket.send_json({
+                                "type": "chat",
+                                "content": f"No pude transcribir el audio: {str(e)}",
+                            })
                 except json.JSONDecodeError:
                     await input_queue.put(data)
 
@@ -497,12 +529,25 @@ async def websocket_endpoint(
 async def health_check():
     return {"status": "online", "agent": "Eva 2.0.0-beta"}
 
-if __name__ == "__main__":
-    # Link the Kernel's event system to the server's wake-up logic
+async def startup():
+    """
+    Full server initialization sequence:
+    1. Register static toolbox services in the Kernel.
+    2. Boot MCP ecosystem and inject MCP tools into the toolbox.
+    """
     kernel.event_callback = handle_kernel_event
-    
-    # Initialize and register all system services in the Kernel
-    asyncio.run(kernel.register_services())
-    
+    await kernel.register_services()
+
+    try:
+        from init_mcp import init_mcp_servers
+        await init_mcp_servers()
+        # Re-register services so Kernel picks up the newly injected MCP tools
+        await kernel.register_services()
+        print("✅ MCP ecosystem loaded and registered in Kernel.")
+    except Exception as e:
+        print(f"⚠️  MCP ecosystem failed to load (non-fatal): {e}")
+
+if __name__ == "__main__":
     print("🚀 Eva Server starting with Proactive Kernel Notifications and Service Registry...")
+    asyncio.run(startup())
     uvicorn.run(app, host="0.0.0.0", port=8000)

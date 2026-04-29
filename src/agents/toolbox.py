@@ -14,9 +14,28 @@ class Tool:
     access: str = "all"  # "all" | "user" | "system"
     roles: List[str] = field(default_factory=lambda: [])  # Roles específicos que pueden acceder
     requires_permission: Optional[str] = None  # ej: "can_write"
+    source: str = "native"  # "native" | nombre del servidor MCP (ej: "filesystem", "fetch")
+    input_schema: Optional[Dict[str, Any]] = None  # Schema JSON real (MCP tools)
 
     def get_spec(self) -> Dict[str, Any]:
-        """Genera la especificación JSON para el LLM."""
+        """
+        Genera la especificación JSON para el LLM.
+        Si input_schema está disponible (tools MCP), lo usa directamente.
+        De lo contrario, introspecciona la firma Python.
+        """
+        if self.input_schema:
+            # Usar el schema real del servidor MCP, limpiando campos incompatibles
+            clean_schema = {k: v for k, v in self.input_schema.items() if k != "$schema"}
+            return {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description or f"Tool: {self.name}",
+                    "parameters": clean_schema
+                }
+            }
+
+        # Introspección de firma Python para tools nativas
         sig = inspect.signature(self.func)
         properties = {}
         required = []
@@ -32,6 +51,10 @@ class Tool:
                 continue
 
             param = sig.parameters[param_name]
+            # Ignorar **kwargs — no es un parámetro real para el LLM
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                continue
+
             annotation = hints.get(param_name, param.annotation if param.annotation != inspect.Parameter.empty else Any)
             
             type_map = {
@@ -41,10 +64,9 @@ class Tool:
                 bool: "boolean",
                 list: "array",
                 dict: "object",
-                Any: "string"  # Default to string for better LLM compatibility
+                Any: "string"
             }
             
-            # Handle generic types (e.g., List[str], Dict[str, Any])
             if hasattr(annotation, "__origin__"):
                 origin = annotation.__origin__
                 if origin == list:
@@ -65,7 +87,7 @@ class Tool:
                 "description": f"Parameter {param_name}"
             }
 
-        spec = {
+        return {
             "type": "function",
             "function": {
                 "name": self.name,
@@ -77,7 +99,6 @@ class Tool:
                 }
             }
         }
-        return spec
 
     async def execute(self, **kwargs) -> Any:
         """Ejecuta la función de la herramienta."""
@@ -144,6 +165,23 @@ class Toolbox:
     def get_service_names(self) -> List[str]:
         """Devuelve los nombres de todas las herramientas."""
         return list(self._tools.keys())
+
+    def get_index_by_source(self, role: str = "USER", permissions: Optional[List[str]] = None) -> Dict[str, List[str]]:
+        """
+        Devuelve un dict {source: [tool_names]} con las tools visibles para el rol dado.
+        Útil para construir el bloque de awareness en el system prompt.
+        """
+        perms = permissions or []
+        grouped: Dict[str, List[str]] = {}
+        for tool in self._tools.values():
+            if tool.access == "system":
+                continue
+            if tool.roles and role not in tool.roles:
+                continue
+            if tool.requires_permission and tool.requires_permission not in perms:
+                continue
+            grouped.setdefault(tool.source, []).append(tool.name)
+        return grouped
 
 
 # Instancia global

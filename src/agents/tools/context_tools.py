@@ -155,6 +155,30 @@ class ContextManagementTools:
         }
 
     @staticmethod
+    async def describe_tool(name: str) -> Dict[str, Any]:
+        """
+        Returns detailed metadata of one tool (description + schema + access),
+        so the agent can consult usage on-demand instead of inflating system prompts.
+        """
+        from src.agents.toolbox import toolbox
+        tool = toolbox.get_tool(name)
+        if not tool:
+            return {"success": False, "error": f"Tool '{name}' not found."}
+
+        spec = tool.get_spec()
+        return {
+            "success": True,
+            "tool": {
+                "name": tool.name,
+                "description": tool.description,
+                "access": tool.access,
+                "requires_permission": tool.requires_permission,
+                "source": tool.source,
+                "parameters": spec.get("function", {}).get("parameters", {}),
+            },
+        }
+
+    @staticmethod
     async def set_directive(persona: Optional[str] = None, always_include_time: Optional[bool] = None,
                             preferred_salutation: Optional[str] = None, custom_rules: Optional[list] = None) -> Dict[str, Any]:
         updates = {}

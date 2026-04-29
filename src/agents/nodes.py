@@ -9,6 +9,21 @@ import json
 import re
 
 # --- UTILS ---
+MAX_REL_MEM_CHARS = 1800
+MAX_MANIFEST_CHARS = 1400
+MAX_NATIVE_TOOLS_IN_PROMPT = 8
+MAX_TOOLS_PER_SOURCE_IN_PROMPT = 4
+
+
+def _truncate_block(text: Any, max_chars: int, label: str) -> str:
+    """
+    Trunca bloques largos para evitar prompts gigantes.
+    Conserva prefijo útil y añade metadato de truncado.
+    """
+    value = str(text or "")
+    if len(value) <= max_chars:
+        return value
+    return f"{value[:max_chars]}\n...[{label} truncado: {len(value) - max_chars} chars omitidos]"
 
 def sanitize_history(messages: List[BaseMessage]) -> List[Dict[str, Any]]:
     """
@@ -96,12 +111,39 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
     # 1. Preparar el Contexto Cognitivo
     ctx = state["cognitive_context"]
     user_role = state.get("user_role", "USER")
-    rel_mem = state.get("context", {}).get("relational_memory", "")
-    
+    rel_mem_raw = state.get("context", {}).get("relational_memory", "")
+    rel_mem = _truncate_block(rel_mem_raw, MAX_REL_MEM_CHARS, "MEMORIA_RELACIONAL")
+
     # 2. Limpiar y Preparar Historial
     messages = sanitize_history(state["messages"])
     
-    # 3. Prompt de Identidad y Estado
+    # 3. Índice de herramientas compactado por origen (ahorro de tokens)
+    tool_groups = _toolbox.get_index_by_source(
+        role=user_role,
+        permissions=state.get("user_permissions", [])
+    )
+    tool_index_lines = []
+    mcp_sources = [s for s in tool_groups if s != "native"]
+    if mcp_sources:
+        tool_index_lines.append("SERVIDORES MCP ACTIVOS:")
+        for src in mcp_sources:
+            src_tools = tool_groups[src]
+            shown = src_tools[:MAX_TOOLS_PER_SOURCE_IN_PROMPT]
+            names = ", ".join(shown)
+            if len(src_tools) > MAX_TOOLS_PER_SOURCE_IN_PROMPT:
+                names += f", ... (+{len(src_tools) - MAX_TOOLS_PER_SOURCE_IN_PROMPT})"
+            tool_index_lines.append(f"  [{src}] ({len(src_tools)}): {names}")
+    if "native" in tool_groups:
+        native_tools = tool_groups["native"]
+        shown = native_tools[:MAX_NATIVE_TOOLS_IN_PROMPT]
+        names = ", ".join(shown)
+        if len(native_tools) > MAX_NATIVE_TOOLS_IN_PROMPT:
+            names += f", ... (+{len(native_tools) - MAX_NATIVE_TOOLS_IN_PROMPT} más)"
+        tool_index_lines.append(f"HERRAMIENTAS NATIVAS: {names}")
+    tool_index_block = "\n".join(tool_index_lines) if tool_index_lines else "ninguna herramienta disponible"
+    manifest_summary = _truncate_block(ctx.to_prompt_summary(), MAX_MANIFEST_CHARS, "COGNITIVE_MANIFEST")
+
+    # 4. Prompt de Identidad y Estado
     # Si el último mensaje es una interrupción, forzamos modo síntesis técnica
     is_synthesis = "SYSTEM_INTERRUPT" in (messages[-1]["content"] if messages else "")
     
@@ -109,9 +151,16 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         f"AGENT: Eva (EvaOS Kernel)\n"
         f"USER: {state.get('user_name')} ({user_role})\n"
         f"MEMORIA_RELACIONAL: {rel_mem}\n\n"
+        f"{tool_index_block}\n\n"
+        f"{manifest_summary}\n\n"
         f"PROTOCOLS:\n"
-        f"  - THOUGHT: <thought> tags obligatorios para razonar.\n"
+        f"  - THOUGHT: Razonamiento interno NO visible al usuario final.\n"
         f"  - IDENTITY: Eres la creación de Emilio. Lealtad absoluta. Tono cálido pero eficiente.\n"
+        f"  - TOOLS: Usa herramientas cuando aporten valor y no inventes capacidades.\n"
+        f"  - TOOL_DISCOVERY: Si necesitas ver todas las capacidades usa 'list_available_tools'.\n"
+        f"  - TOOL_USAGE: Si dudas de parámetros o forma de uso de una tool, usa 'describe_tool' antes de ejecutarla.\n"
+        f"  - MCP: Los servidores MCP listados arriba son capacidades activas y reales.\n"
+        f"  - DESKTOP: Prioriza herramientas desktop_* persistentes para automatización de escritorio.\n"
     )
     
     if is_synthesis:
@@ -124,11 +173,77 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         system_prompt += "\nESTADO: INTERACCIÓN FLUIDA."
 
     # 4. Llamada al LLM (Siempre Gemini Pro para el cerebro)
+    # CRÍTICO: Limitar tools para evitar saturar el contexto (Gemini rechaza payloads >50 tools)
+    all_tools = _toolbox.get_for_agent(role=user_role, permissions=state.get("user_permissions", []))
+    
+    # Filtrado inteligente: detectar keywords en el último mensaje para priorizar tools relevantes
+    last_user_msg = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user_msg = (m.get("content") or "").lower()
+            break
+    
+    # Siempre incluir tools core (sin source filter - son las nativas críticas)
+    core_tools = [
+        "search_knowledge", "retrieve_relational_memory", "query_cognitive_context",
+        "desktop_list_apps", "desktop_open", "desktop_run_sequence", "desktop_find_program",
+        "desktop_web_search", "desktop_web_search_links", "desktop_web_open_result",
+        "list_available_tools", "describe_tool"
+    ]
+    
+    # Filtrar tools por keywords en el mensaje del usuario
+    relevant_keywords = {
+        "chrome": ["desktop_", "fetch_url"],
+        "navegador": ["desktop_", "fetch_url"],
+        "youtube": ["desktop_", "fetch_url"],
+        "instagram": ["desktop_", "fetch_url"],
+        "ig": ["desktop_", "fetch_url"],
+        "facebook": ["desktop_", "fetch_url"],
+        "fb": ["desktop_", "fetch_url"],
+        "browser": ["browser_", "desktop_", "fetch_url"],
+        "enlace": ["browser_", "desktop_", "fetch_url"],
+        "link": ["browser_", "desktop_", "fetch_url"],
+        "resultado": ["browser_", "desktop_", "fetch_url"],
+        "google": ["browser_", "desktop_", "fetch_url"],
+        "perfil": ["desktop_", "fetch_url"],
+        "video": ["desktop_", "fetch_url"],
+        "archivo": ["write_file", "read_file", "create_document", "desktop_"],
+        "documento": ["write_file", "read_file", "create_document", "upload_document"],
+        "busca": ["search_files", "search_knowledge", "fetch_url"],
+        "abre": ["desktop_", "open_application"],
+        "nota": ["desktop_", "write_file", "create_document"],
+        "guarda": ["write_file", "create_document", "desktop_"],
+    }
+    
+    priority_prefixes = set()
+    for keyword, prefixes in relevant_keywords.items():
+        if keyword in last_user_msg:
+            priority_prefixes.update(prefixes)
+    
+    # Filtrar tools: core + relevantes por keyword
+    filtered_tools = []
+    for tool in all_tools:
+        tool_name = tool.get("function", {}).get("name", "")
+        # Incluir si es core o matchea algún prefix relevante
+        if tool_name in core_tools:
+            filtered_tools.append(tool)
+        elif any(tool_name.startswith(prefix) for prefix in priority_prefixes):
+            filtered_tools.append(tool)
+    
+    # Si no hay keywords detectadas, tomar las primeras 30 tools (fallback)
+    if not priority_prefixes:
+        filtered_tools = all_tools[:30]
+    
+    # Limitar a máximo 35 tools para no saturar
+    final_tools = filtered_tools[:35]
+    
+    print(f"🔧 [Tools Filter] {len(all_tools)} disponibles → {len(final_tools)} enviadas al LLM")
+    
     res = await llm_manager.call_llm(
         messages=messages,
         model_type="reasoning", # Gemini Pro
         system_prompt=system_prompt,
-        tools=_toolbox.get_for_agent(role=user_role, permissions=state.get("user_permissions", [])),
+        tools=final_tools,
         llm_config=ctx.get("llm_config")
     )
 
@@ -141,7 +256,9 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         raw_content = str(res) if res is not None else ""
 
     # Limpiar el razonamiento interno del output final
-    clean_content = re.sub(r'<thought>.*?</thought>', '', raw_content, flags=re.DOTALL).strip()
+    clean_content = re.sub(r'<thought>.*?</thought>', '', raw_content, flags=re.DOTALL | re.IGNORECASE)
+    clean_content = re.sub(r'(?im)^\s*(thought|pensamiento)\s*:\s*.*$', '', clean_content)
+    clean_content = clean_content.strip()
     # Fallback de seguridad
     if not clean_content and not hasattr(res, "tool_calls"):
         clean_content = "Entendido. ¿En qué más puedo ayudarte?"
@@ -166,11 +283,27 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
 
     tool_responses = []
     for call in last_msg.tool_calls:
-        # Extraer nombre y argumentos
-        name = call["function"]["name"] if isinstance(call, dict) else call.function.name
-        args_raw = call["function"]["arguments"] if isinstance(call, dict) else call.function.arguments
-        args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-        
+        # Normalizar acceso a nombre, argumentos e id tanto para dicts (Firestore/LangChain)
+        # como para objetos LiteLLM (ChatCompletionMessageToolCall)
+        if isinstance(call, dict):
+            # Formato LangChain nativo: {"name": ..., "args": {...}, "id": ...}
+            # Formato OpenAI/LiteLLM serializado: {"function": {"name":..., "arguments":...}, "id":...}
+            if "name" in call:
+                name = call["name"]
+                args = call.get("args", {})
+                call_id = call.get("id", "unknown")
+            else:
+                name = call.get("function", {}).get("name", "unknown")
+                args_raw = call.get("function", {}).get("arguments", {})
+                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
+                call_id = call.get("id", "unknown")
+        else:
+            # Objeto LiteLLM: call.function.name / call.function.arguments / call.id
+            name = getattr(getattr(call, "function", None), "name", "unknown")
+            args_raw = getattr(getattr(call, "function", None), "arguments", {})
+            args = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+            call_id = getattr(call, "id", "unknown")
+
         # Ejecución vía Kernel
         print(f"   ⚙️ Servicio: {name}")
         report = await kernel.execute_service(
@@ -185,7 +318,7 @@ async def tool_execution_node(state: AgentState) -> Dict[str, Any]:
         # Crear mensaje de resultado de herramienta
         tool_responses.append(ToolMessage(
             content=json.dumps(report),
-            tool_call_id=call.get("id") or call.id
+            tool_call_id=call_id
         ))
 
     return {"messages": tool_responses}

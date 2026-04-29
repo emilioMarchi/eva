@@ -1,4 +1,5 @@
 import os
+import asyncio
 from typing import List, Dict, Any, Optional
 from litellm import acompletion, completion_cost
 from dotenv import load_dotenv
@@ -38,6 +39,9 @@ class LLMManager:
         
         # FALLBACK MODEL: Universal emergency model
         self.FALLBACK_MODEL = "gemini/gemini-2.5-flash"
+        # Robustez frente a respuestas vacías/intermitentes del proveedor
+        self.EMPTY_RESPONSE_MAX_RETRIES = 3
+        self.EMPTY_RESPONSE_BACKOFF_SECONDS = 1.0
         
     async def call_llm(
         self, 
@@ -68,6 +72,12 @@ class LLMManager:
         else:
             model = interaction_model
         
+        # Evita costo doble (Flash->Pro) cuando el turno de razonamiento requiere tools.
+        # Si config externa fuerza Flash para reasoning, subimos a Pro de forma preventiva.
+        if model_type == "reasoning" and "tools" in kwargs and "flash" in str(model).lower():
+            print(f"⚙️ [LLM_ROUTE] reasoning con tools detectado en {model}. Usando gemini/gemini-2.5-pro para estabilidad.")
+            model = "gemini/gemini-2.5-pro"
+        
         # DEBUG: Log exactly which model is being used to ensure alignment
         print(f"🚀 [LLM_CALL] Type: {model_type} | Model: {model} | Temp: {final_temp}")
         
@@ -86,29 +96,78 @@ class LLMManager:
         print(f"DEBUG [LLM_PAYLOAD] Model: {model} | Messages: {formatted_messages}")
 
         
+        # Gemini 2.5 Flash es un modelo "thinking" — sin thinking_budget explícito
+        # puede agotar el output con tokens internos y devolver content vacío.
+        # Forzamos thinking deshabilitado para evitar Finish Reason: UNKNOWN.
+        is_flash_model = "flash" in model.lower()
+        if is_flash_model and "thinking" not in kwargs:
+            kwargs["thinking"] = {"type": "disabled"}
+
+        # Modelo de escalado: si el modelo primario falla, usar Pro con tools
+        ESCALATION_MODEL = "gemini/gemini-2.5-pro"
+        
         try:
-            response = await acompletion(
-                model=model,
-                messages=formatted_messages,
-                temperature=final_temp,
-                # Disable safety filters to prevent empty responses on complex cognitive prompts
-                safety_settings=[
-                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-                ],
-                **kwargs
-            )
-            
-            if not response or not response.choices:
-                # Introspección del objeto response para depurar bloqueos
+            response = None
+            for attempt in range(1, self.EMPTY_RESPONSE_MAX_RETRIES + 1):
+                response = await acompletion(
+                    model=model,
+                    messages=formatted_messages,
+                    temperature=final_temp,
+                    safety_settings=[
+                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                    ],
+                    **kwargs
+                )
+
+                if response and getattr(response, "choices", None):
+                    first = response.choices[0]
+                    message = getattr(first, "message", None)
+                    has_tool_calls = bool(getattr(message, "tool_calls", None)) if message else False
+                    has_text = bool((getattr(message, "content", None) or "").strip()) if message else False
+                    if has_tool_calls or has_text:
+                        break
+
                 finish_reason = "UNKNOWN"
-                if response and hasattr(response, 'choices') and len(response.choices) > 0:
-                    finish_reason = getattr(response.choices[0], 'finish_reason', 'NONE')
-                
-                print(f"❌ [LLM_ERROR] Empty response from {model}. Finish Reason: {finish_reason}")
-                raise RuntimeError(f"The LLM ({model}) returned an empty response. Finish Reason: {finish_reason}. This is typically due to safety filters (SAFETY) or API instability.")
+                if response and hasattr(response, "choices") and len(response.choices) > 0:
+                    finish_reason = getattr(response.choices[0], "finish_reason", "NONE")
+                print(
+                    f"⚠️ [LLM_EMPTY] Attempt {attempt}/{self.EMPTY_RESPONSE_MAX_RETRIES} "
+                    f"from {model}. Finish Reason: {finish_reason}"
+                )
+                if attempt < self.EMPTY_RESPONSE_MAX_RETRIES:
+                    await asyncio.sleep(self.EMPTY_RESPONSE_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+                else:
+                    # Escalar a Pro si el modelo primario falló (mantiene tools activas)
+                    if model != ESCALATION_MODEL:
+                        print(f"❌ [LLM_ERROR] {model} vacío tras {self.EMPTY_RESPONSE_MAX_RETRIES} intentos. Escalando a {ESCALATION_MODEL}...")
+                        escalation_kwargs = {k: v for k, v in kwargs.items() if k != "thinking"}
+                        response = await acompletion(
+                            model=ESCALATION_MODEL,
+                            messages=formatted_messages,
+                            temperature=final_temp,
+                            safety_settings=[
+                                {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                                {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                                {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                            ],
+                            **escalation_kwargs
+                        )
+                        if response and getattr(response, "choices", None):
+                            first = response.choices[0]
+                            escalation_msg = getattr(first, "message", None)
+                            has_tc = bool(getattr(escalation_msg, "tool_calls", None)) if escalation_msg else False
+                            has_txt = bool((getattr(escalation_msg, "content", None) or "").strip()) if escalation_msg else False
+                            if has_tc or has_txt:
+                                print(f"✅ [LLM_ESCALATION] Pro respondió correctamente.")
+                                # Continuar con este response (sale del loop)
+                                break
+                        print(f"❌ [LLM_ERROR] Escalación a Pro también falló.")
+                    else:
+                        print(f"❌ [LLM_ERROR] Empty response from {model}. Finish Reason: {finish_reason}")
 
             # Token usage tracking
             usage = getattr(response, 'usage', None)
@@ -116,15 +175,27 @@ class LLMManager:
                 prompt_tokens = getattr(usage, 'prompt_tokens', 0)
                 completion_tokens = getattr(usage, 'completion_tokens', 0)
                 total_tokens = getattr(usage, 'total_tokens', 0)
-                print(f"📊 [TOKENS] Model: {model} | Prompt: {prompt_tokens} | Completion: {completion_tokens} | Total: {total_tokens}")
+                bar = "█" * min(int(prompt_tokens / 500), 40)
+                print(
+                    f"\n┌─ 📊 TOKEN USAGE ({'⚠️ ALTO' if prompt_tokens > 15000 else 'OK'})\n"
+                    f"│  Modelo    : {model}\n"
+                    f"│  Prompt    : {prompt_tokens:,} tok  {bar}\n"
+                    f"│  Completion: {completion_tokens:,} tok\n"
+                    f"│  TOTAL     : {total_tokens:,} tok\n"
+                    f"└{'─' * 40}"
+                )
 
             # Handle Tool Calls: If the model returns tool calls, return the whole message object
             # instead of just the content string to avoid IndexError and preserve tool data.
             message = response.choices[0].message
             if hasattr(message, "tool_calls") and message.tool_calls:
                 return message
-                
-            return message.content if message.content else ""
+
+            content = message.content if message.content else ""
+            # Defensa final: no propagar string vacío silenciosamente
+            if not str(content).strip():
+                raise RuntimeError(f"The LLM ({model}) returned empty content after successful choice parsing.")
+            return content
         except Exception as e:
             # Fallback logic: Handle Rate Limits (429) and Service Unavailable (503)
             error_msg = str(e)
@@ -135,7 +206,7 @@ class LLMManager:
                     response = await acompletion(
                         model=self.FALLBACK_MODEL,
                         messages=formatted_messages,
-                        temperature=temperature,
+                        temperature=final_temp,
                         **kwargs
                     )
                     if not response or not response.choices:
