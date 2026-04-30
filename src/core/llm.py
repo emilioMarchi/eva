@@ -30,9 +30,9 @@ class LLMManager:
         # We use the 'gemini/' prefix for LiteLLM to route to Google Gemini
         
         # PRIMARY MODELS: Multi-tier architecture for balanced IQ and Latency
-        # 1. The Architect: High reasoning for planning and graph generation
-        self.REASONING_MODEL = "gemini/gemini-2.5-pro"
-        # 2. The Operator: High speed for tool calling and technical synthesis
+        # 1. Reasoning tier (default Flash for cost; escalates to Pro on empty response — see call_llm)
+        self.REASONING_MODEL = "gemini/gemini-2.5-flash"
+        # 2. The Operator: High speed for lighter synthesis / extraction
         self.INTERACTION_MODEL = "gemini/gemini-2.5-flash"
         # 3. The Narrator: Open model for fluid identity and low-cost interaction
         self.NARRATOR_MODEL = "gemma/gemma-4-26b-a4b"
@@ -54,7 +54,7 @@ class LLMManager:
     ) -> Any:
         """
         Generic async method to call the LLM.
-        model_type: 'reasoning' (Pro), 'interaction' (Flash), or 'narrator' (Gemma)
+        model_type: 'reasoning' (default Flash via reasoning_model; override for Pro), 'interaction', or 'narrator' (Gemma)
         """
         # Use config from Firestore if provided, otherwise use hardcoded defaults
         cfg = llm_config or {}
@@ -71,12 +71,6 @@ class LLMManager:
             model = narrator_model
         else:
             model = interaction_model
-        
-        # Evita costo doble (Flash->Pro) cuando el turno de razonamiento requiere tools.
-        # Si config externa fuerza Flash para reasoning, subimos a Pro de forma preventiva.
-        if model_type == "reasoning" and "tools" in kwargs and "flash" in str(model).lower():
-            print(f"⚙️ [LLM_ROUTE] reasoning con tools detectado en {model}. Usando gemini/gemini-2.5-pro para estabilidad.")
-            model = "gemini/gemini-2.5-pro"
         
         # DEBUG: Log exactly which model is being used to ensure alignment
         print(f"🚀 [LLM_CALL] Type: {model_type} | Model: {model} | Temp: {final_temp}")

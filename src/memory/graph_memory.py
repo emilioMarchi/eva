@@ -42,11 +42,12 @@ class GraphMemory:
         
         messages = [{"role": "user", "content": f"Text: {text}"}]
         
-        # Use reasoning model for precise Cypher generation
+        # Cypher errors corrupt Neo4j — keep Pro for this path (Flash for everything else by default)
         cypher_text = await llm_manager.call_llm(
             messages=messages,
             model_type="reasoning",
-            system_prompt=system_prompt
+            system_prompt=system_prompt,
+            llm_config={"reasoning_model": "gemini/gemini-2.5-pro"},
         )
         
         # Clean Markdown code blocks if present and handle NoneType

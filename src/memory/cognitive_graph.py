@@ -100,8 +100,8 @@ class CognitiveGraph:
         try:
             response = await llm_manager.call_llm(
                 messages=[{"role": "user", "content": extraction_prompt}],
-                model_type="reasoning",
-                system_prompt="Eres un extractor de grafos de alta precisión que solo responde en JSON."
+                model_type="interaction",
+                system_prompt="Eres un extractor de grafos de alta precisión que solo responde en JSON.",
             )
             
             content = response.content if hasattr(response, 'content') else str(response)

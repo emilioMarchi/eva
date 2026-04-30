@@ -700,6 +700,38 @@ class DesktopService:
         except Exception:
             return self._launch_via_wmic(command, args)
 
+    def _resolve_browser_exe(self, browser: str) -> Optional[str]:
+        """Ruta al ejecutable del navegador (Chrome/Edge) para abrir URLs sin pyautogui."""
+        b = (browser or "chrome").strip().lower()
+        if b in ("chrome", "google chrome"):
+            return find_program("chrome")
+        if b in ("edge", "microsoft edge", "msedge"):
+            p = find_program("msedge")
+            return p or _search_in_common_locations("edge")
+        cand = self._resolve_cmd(b)
+        if isinstance(cand, str) and cand.lower().endswith(".exe") and os.path.isfile(cand):
+            return cand
+        fp = find_program(b.replace(".exe", ""))
+        return fp if fp and str(fp).lower().endswith(".exe") else None
+
+    def _spawn_browser_with_url(self, browser: str, url: str) -> bool:
+        """
+        Abre una URL pasándola como argumento al .exe del navegador.
+        Evita pyautogui.write(): con teclado ES-LATAM ':' y '/' no coinciden con US-QWERTY
+        y Chrome termina buscando en Google texto tipo https^^çç...
+        """
+        exe = self._resolve_browser_exe(browser)
+        if not exe or not os.path.isfile(exe):
+            return False
+        try:
+            cf = 0
+            if os.name == "nt":
+                cf = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen([exe, url], close_fds=False, creationflags=cf)
+            return True
+        except Exception:
+            return False
+
     # ── Resolución de sesión ────────────────────────────────────────
 
     async def _resolve_session(
@@ -901,13 +933,20 @@ class DesktopService:
 
         session = await self._resolve_session(browser, 0)
         opened_now = False
-        if not session:
+        via = "subprocess"
+        if self._spawn_browser_with_url(browser, url):
+            opened_now = not bool(session)
+            await asyncio.sleep(1.2)
+        elif not session:
             opened = await self.open_app(browser, url)
             if not opened.get("success"):
                 return {"success": False, "error": opened.get("error", "No se pudo abrir navegador")}
             opened_now = True
+            via = "open_app"
             await asyncio.sleep(0.8)
+            await asyncio.sleep(1.2)
         else:
+            via = "pyautogui_fallback"
             fr = await self.focus(browser, 0)
             if not fr.get("success"):
                 return {"success": False, "error": fr.get("error", "No se pudo enfocar navegador")}
@@ -920,8 +959,8 @@ class DesktopService:
             await asyncio.to_thread(lambda: pyautogui.write(url, interval=0.01))
             await asyncio.sleep(0.1)
             await asyncio.to_thread(lambda: pyautogui.press("enter"))
+            await asyncio.sleep(1.2)
 
-        await asyncio.sleep(1.2)
         title = await asyncio.to_thread(_get_foreground_window_title)
         return {
             "success": True,
@@ -932,6 +971,7 @@ class DesktopService:
             "opened_now": opened_now,
             "new_tab": bool(new_tab),
             "foreground_title": title,
+            "opened_via": via,
         }
 
     async def web_search_links(
@@ -1198,6 +1238,18 @@ class DesktopService:
         if not u.startswith(("http://", "https://")):
             return {"success": False, "error": "La URL debe empezar con http:// o https://"}
 
+        if self._spawn_browser_with_url(browser, u):
+            await asyncio.sleep(1.2)
+            title = await asyncio.to_thread(_get_foreground_window_title)
+            return {
+                "success": True,
+                "url": u,
+                "browser": browser,
+                "new_tab": bool(new_tab),
+                "foreground_title": title,
+                "opened_via": "browser_exe+url",
+            }
+
         session = await self._resolve_session(browser, 0)
         if not session:
             opened = await self.open_app(browser, u)
@@ -1211,6 +1263,7 @@ class DesktopService:
                 "browser": browser,
                 "new_tab": False,
                 "foreground_title": title,
+                "opened_via": "open_app",
             }
 
         fr = await self.focus(browser, 0)
@@ -1232,6 +1285,7 @@ class DesktopService:
             "browser": browser,
             "new_tab": bool(new_tab),
             "foreground_title": title,
+            "opened_via": "pyautogui_fallback",
         }
 
     async def web_open_result(
@@ -1253,9 +1307,24 @@ class DesktopService:
         if not items or index < 1 or index > len(items):
             return {"success": False, "error": f"Índice inválido: {index}", "available": len(items)}
         chosen = items[index - 1]
+        dest = (chosen.get("url") or "").strip()
+
+        if self._spawn_browser_with_url(browser, dest):
+            await asyncio.sleep(1.2)
+            title = await asyncio.to_thread(_get_foreground_window_title)
+            return {
+                "success": True,
+                "query": query,
+                "engine": engine,
+                "selected_index": index,
+                "selected": chosen,
+                "foreground_title": title,
+                "opened_via": "browser_exe+url",
+            }
+
         session = await self._resolve_session(browser, 0)
         if not session:
-            opened = await self.open_app(browser, chosen["url"])
+            opened = await self.open_app(browser, dest)
             if not opened.get("success"):
                 return opened
             await asyncio.sleep(0.8)
@@ -1267,6 +1336,7 @@ class DesktopService:
                 "selected_index": index,
                 "selected": chosen,
                 "foreground_title": title,
+                "opened_via": "open_app",
             }
 
         fr = await self.focus(browser, 0)
@@ -1275,10 +1345,9 @@ class DesktopService:
         if new_tab:
             await asyncio.to_thread(lambda: pyautogui.hotkey("ctrl", "t"))
             await asyncio.sleep(0.15)
-        # Reusar ventana ya enfocada: navegar directo a URL elegida
         await asyncio.to_thread(lambda: pyautogui.hotkey("ctrl", "l"))
         await asyncio.sleep(0.1)
-        await asyncio.to_thread(lambda: pyautogui.write(chosen["url"], interval=0.01))
+        await asyncio.to_thread(lambda: pyautogui.write(dest, interval=0.01))
         await asyncio.sleep(0.1)
         await asyncio.to_thread(lambda: pyautogui.press("enter"))
         await asyncio.sleep(1.0)
@@ -1290,6 +1359,7 @@ class DesktopService:
             "selected_index": index,
             "selected": chosen,
             "foreground_title": title,
+            "opened_via": "pyautogui_fallback",
         }
 
     async def execute_sequence(

@@ -60,3 +60,7 @@ Desktop.ini
 # ----------------------------
 data/browser_profile/
 data/saved_cookies.json
+temp/
+temp_downloads/
+last_capture.png
+*.log

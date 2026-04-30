@@ -75,7 +75,7 @@ class TextProcessor:
         messages = [{"role": "user", "content": f"Contenido del Documento:\n\n{chunks_formatted}"}]
         
         try:
-            # Usamos el modelo de razonamiento (Pro) para la indexación
+            # Structured doc index: Flash by default (reasoning tier); override via llm_config if needed
             response = await llm_manager.call_llm(
                 messages=messages,
                 model_type="reasoning",

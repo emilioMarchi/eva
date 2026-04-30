@@ -164,6 +164,12 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         f"Si el usuario pide interactuar con ventanas YA ABIERTAS del sistema, prioriza get_open_windows/focus_window.\n"
         f"  - ARCHIVOS_NUBE: create_document sube texto a la nube; download_document lo trae al disco local (session_id + carpeta destino). "
         f"No simules 'Guardar como' del navegador para archivos creados con create_document.\n"
+        f"  - WEB_UI: Para abrir una URL en el Chrome/Edge del usuario usá desktop_web_open_url. "
+        f"Playwright (playwright_*) usa Chromium aparte para scrape/render; no es la misma ventana que el navegador habitual.\n"
+        f"  - PLAYWRIGHT_DOM: Para hrefs/selectores tras JS usá playwright_list_links o playwright_fetch_dom_html; "
+        f"playwright_fetch_rendered solo da texto visible.\n"
+        f"  - WEB_CONFIRM: No afirmes éxito visual hasta que foreground_title o contenido coincidan con la URL pedida; "
+        f"si ves 'Buscar con Google' con texto raro, la navegación falló.\n"
     )
     
     if is_synthesis:
@@ -199,24 +205,36 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
     
     # Filtrar tools por keywords en el mensaje del usuario
     relevant_keywords = {
-        "chrome": ["desktop_", "fetch_url", "focus_window", "get_open_windows", "open_application"],
-        "navegador": ["desktop_", "fetch_url", "focus_window", "get_open_windows", "open_application"],
+        "chrome": ["desktop_", "fetch_url", "playwright_", "focus_window", "get_open_windows", "open_application"],
+        "navegador": ["desktop_", "fetch_url", "playwright_", "focus_window", "get_open_windows", "open_application"],
         "youtube": ["desktop_", "fetch_url"],
         "instagram": ["desktop_", "fetch_url"],
         "ig": ["desktop_", "fetch_url"],
         "facebook": ["desktop_", "fetch_url"],
         "fb": ["desktop_", "fetch_url"],
-        "browser": ["browser_", "desktop_", "fetch_url", "focus_window", "get_open_windows"],
+        "browser": ["browser_", "desktop_", "fetch_url", "playwright_", "focus_window", "get_open_windows"],
+        "playwright": ["playwright_"],
+        "render": ["playwright_"],
+        "renderizado": ["playwright_"],
+        "javascript": ["playwright_"],
+        "js": ["playwright_"],
+        "dinamico": ["playwright_"],
+        "dinámico": ["playwright_"],
+        "spa": ["playwright_"],
+        "dom": ["playwright_"],
         "ventana": ["focus_window", "get_open_windows", "desktop_"],
         "enfoca": ["focus_window", "get_open_windows"],
         "enfocar": ["focus_window", "get_open_windows"],
         "foco": ["focus_window", "get_open_windows"],
         "pestaña": ["focus_window", "get_open_windows", "browser_"],
         "pestana": ["focus_window", "get_open_windows", "browser_"],
-        "enlace": ["browser_", "desktop_", "fetch_url"],
-        "link": ["browser_", "desktop_", "fetch_url"],
-        "resultado": ["browser_", "desktop_", "fetch_url"],
-        "google": ["browser_", "desktop_", "fetch_url"],
+        "enlace": ["browser_", "desktop_", "fetch_url", "playwright_"],
+        "link": ["browser_", "desktop_", "fetch_url", "playwright_"],
+        "resultado": ["browser_", "desktop_", "fetch_url", "playwright_"],
+        "google": ["browser_", "desktop_", "fetch_url", "playwright_"],
+        "fetch": ["fetch_url", "fetch_url_advanced", "fetch_session_"],
+        "html": ["fetch_url", "fetch_url_advanced", "fetch_session_"],
+        "crudo": ["fetch_url", "fetch_url_advanced"],
         "perfil": ["desktop_", "fetch_url"],
         "video": ["desktop_", "fetch_url"],
         "archivo": ["write_file", "read_file", "create_document", "download_document", "upload_document", "desktop_"],
@@ -257,7 +275,7 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
     
     res = await llm_manager.call_llm(
         messages=messages,
-        model_type="reasoning", # Gemini Pro
+        model_type="reasoning",  # default Flash; llm.py escalates to Pro if response empty
         system_prompt=system_prompt,
         tools=final_tools,
         llm_config=ctx.get("llm_config")

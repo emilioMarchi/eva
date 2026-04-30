@@ -200,7 +200,7 @@ def register_all_tools():
         "desktop_web_search": (dt.desktop_web_search, "Navegación web dinámica: construye URLs correctas para google/youtube/instagram/facebook y navega de forma robusta. Si el navegador no está abierto lo abre; si ya está abierto lo reutiliza. Opcionalmente abre nueva pestaña.", "all", desktop_web_search_schema),
         "desktop_web_search_links": (dt.desktop_web_search_links, "Lista resultados (título + URL). Hasta 20. SERP principal: Startpage (google/ddg/bing son alias). Si Startpage no devuelve enlaces, RSS Bing. prefer_html_serp=false amplía RSS legal. Siguiente paso: desktop_web_open_url.", "all", desktop_web_search_links_schema),
         "desktop_web_open_result": (dt.desktop_web_open_result, "Vuelve a buscar y abre un resultado por índice. Si ya tenés la lista, usá desktop_web_open_url para no repetir la búsqueda.", "all", desktop_web_open_result_schema),
-        "desktop_web_open_url": (dt.desktop_web_open_url, "Abre una URL concreta en Chrome/control de escritorio (sin repetir búsqueda). Ideal después de desktop_web_search_links.", "all", desktop_web_open_url_schema),
+        "desktop_web_open_url": (dt.desktop_web_open_url, "Abre una URL en Chrome/Edge del sistema pasando la URL al ejecutable (sin tipear en la barra; evita fallos con teclado ES-LATAM). Ideal después de desktop_web_search_links. Playwright abre Chromium aparte, no tu Chrome habitual.", "all", desktop_web_open_url_schema),
     }
     for name, (func, desc, access, schema) in desktop_tools.items():
         tb.register(Tool(name=name, func=func, description=desc, access=access, input_schema=schema))
