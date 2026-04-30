@@ -40,6 +40,19 @@ class CognitiveGraph:
         Filters redundant technical data to avoid prompt saturation.
         """
         await self._ensure_graph_connection()
+
+        # No gastar LLM en órdenes operativas cortas sin señal de memoria relacional (ej. "probá descargarlo otra vez")
+        t = (text or "").strip()
+        if len(t) < 120:
+            rel_hint = re.search(
+                r"\b(novia|novio|espos[oa]|marido|mujer|hij[oa]s?|madre|padre|herman[oa]s?|"
+                r"abuel[oa]|jefe|trabaj|empleo|vivo|viv[íi]|mund|empresa|socio|fundador|"
+                r"me llamo|mi nombre|conoc[íi] a|familia|pareja|amig[oa])\w*",
+                t,
+                re.I,
+            )
+            if not rel_hint and "http" not in t.lower():
+                return "skipped_short_non_relational"
         
         # PRE-FILTER: Avoid storing technical dumps or tool lists as evidence
         if any(keyword in text.lower() for keyword in ["list_available_tools", "upload_document", "SISTEMA:", "SISTEMA_INTERRUPT"]):

@@ -21,7 +21,7 @@ from html import unescape
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import psutil
 import pyautogui
@@ -30,6 +30,28 @@ import win32gui
 import win32process
 
 pyautogui.FAILSAFE = False  # No fallar si el cursor llega a la esquina
+
+MAX_WEB_RESULTS = 20
+# Evita que un solo dominio llene toda la lista (p. ej. directorios masivos en RSS).
+MAX_RESULTS_PER_HOST_WEB = 2
+# Tras llenar con diversidad, permite más URLs del mismo host si faltan slots.
+WEB_SEARCH_RELAXED_PER_HOST_CAP = 6
+WEB_SEARCH_DIVERSIFY_POOL_MULT = 12
+WEB_SEARCH_DIVERSIFY_POOL_MIN = 48
+# Relevancia mínima para mezclar dominios en búsqueda legal (TLD no local).
+LEGAL_DIVERSIFY_FILL_MIN_SCORE = 6
+# Sitios .ar a menudo tienen título corto sin la keyword «abogado»; no los tiremos.
+LEGAL_DIVERSIFY_LOCAL_AR_MIN_SCORE = 2
+
+DEFAULT_WEB_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/123.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+}
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -153,6 +175,320 @@ def _wait_file_ready(path: str, timeout: float = 3.0, min_size: int = 1) -> Dict
         # sleep corto bloqueante porque corre en thread
         time.sleep(0.15)
     return {"exists": target.exists(), "size": (target.stat().st_size if target.exists() else 0), "path": str(target), "error": last_error}
+
+
+# ──────────────────────────────────────────────────────────────────
+# Búsqueda web: expansión de queries y RSS (fallback SERP)
+# ──────────────────────────────────────────────────────────────────
+
+
+def _legal_search_intent(query: str) -> bool:
+    ql = (query or "").lower()
+    return any(
+        x in ql
+        for x in (
+            "abog",
+            "jurid",
+            "juríd",
+            "bufet",
+            "bufete",
+            "estudio jur",
+            "despacho",
+            "litig",
+            "demanda",
+            "notarial",
+        )
+    )
+
+
+_JUNK_SNIPPETS_LEGAL = (
+    "dle.rae.es",
+    "rae.es/",
+    "unicen.edu.ar/content/estudios-de-grado",
+    "argentina.gob.ar/educacion",
+    "tecnicas-de-estudio",
+    "diccionario de la lengua española",
+    "| definición |",
+)
+
+
+def _is_junk_legal_result(title: str, url: str) -> bool:
+    hay = f"{title} {url}".lower()
+    return any(j in hay for j in _JUNK_SNIPPETS_LEGAL)
+
+
+def _expanded_search_queries(query: str) -> List[str]:
+    q = (query or "").strip()
+    if not q:
+        return []
+    low = q.lower()
+    variants = [q]
+    if _legal_search_intent(q):
+        variants.extend(
+            [
+                f"{q} abogados",
+                f"bufete abogados {q}",
+                f"abogados {q}",
+            ]
+        )
+        if "santa fe" in low:
+            variants.extend(
+                [
+                    '"estudio jurídico" Santa Fe abogados',
+                    "estudio jurídico Santa Fe Argentina",
+                    "bufete abogados Santa Fe Argentina",
+                    "despacho jurídico Santa Fe",
+                ]
+            )
+    seen: set[str] = set()
+    out: List[str] = []
+    for v in variants:
+        v = re.sub(r"\s+", " ", v.strip())
+        if v and v.lower() not in seen:
+            seen.add(v.lower())
+            out.append(v)
+    return out
+
+
+def _legal_result_score(title: str, url: str, query: str) -> int:
+    if _is_junk_legal_result(title, url):
+        return -100
+    hay = f"{title} {url}".lower()
+    ql = (query or "").lower()
+    score = 0
+    host = _normalized_hostname(url)
+    if host:
+        for noise in (
+            "reddit.com",
+            "youtube.com",
+            "wordreference.com",
+            "facebook.com",
+            "instagram.com",
+            "pinterest.com",
+            "tiktok.com",
+            "quora.com",
+        ):
+            if host == noise or host.endswith("." + noise):
+                score -= 42
+                break
+    if any(x in hay for x in ("abog", "jurid", "juríd", "bufet", "despacho", "lex", "law ", "asesor")):
+        score += 14
+    if "estudio" in hay and ("jur" in hay or "legal" in hay):
+        score += 10
+    if "santa fe" in ql and "santa fe" in hay:
+        score += 10
+    elif "rosario" in ql and "rosario" in hay:
+        score += 8
+    if ".edu.ar" in hay and "abog" not in hay:
+        score -= 15
+    if "arquitectura" in hay or "diseño de mobiliario" in hay:
+        score -= 20
+    for word in re.split(r"\W+", ql):
+        if len(word) >= 4 and word in hay:
+            score += 2
+    return score
+
+
+def _extract_bing_rss_items(xml_text: str, limit: int) -> List[Dict[str, str]]:
+    results: List[Dict[str, str]] = []
+    pattern = re.compile(
+        r"<item>\s*<title>(.*?)</title>\s*<link>(.*?)</link>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(xml_text or ""):
+        title = unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+        link = unescape(m.group(2)).strip()
+        if title and link.startswith("http"):
+            results.append({"title": title, "url": link})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _bing_rss_fetch_sync(query: str, rss_item_cap: int) -> List[Dict[str, str]]:
+    q_enc = quote_plus(query)
+    rss_url = f"https://www.bing.com/search?q={q_enc}&format=rss&count={rss_item_cap}"
+    try:
+        req = Request(rss_url, headers=DEFAULT_WEB_HEADERS)
+        with urlopen(req, timeout=14) as resp:
+            xml_text = resp.read().decode("utf-8", errors="ignore")
+        return _extract_bing_rss_items(xml_text, rss_item_cap)
+    except Exception:
+        return []
+
+
+def _dedupe_web_results(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen: set[str] = set()
+    out: List[Dict[str, Any]] = []
+    for r in items:
+        u = (r.get("url") or "").strip()
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        out.append(r)
+    return out
+
+
+def _normalized_hostname(url: str) -> str:
+    try:
+        h = (urlparse(url).netloc or "").strip().lower()
+        if h.startswith("www."):
+            return h[4:]
+        return h
+    except Exception:
+        return ""
+
+
+def _diversify_web_results(
+    items: List[Dict[str, Any]],
+    max_results: int,
+    per_host: int = MAX_RESULTS_PER_HOST_WEB,
+    eligible: Optional[Callable[[Dict[str, Any]], bool]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Recorre `items` en orden de prioridad y arma hasta `max_results` entradas sin
+    repetir URL y sin pasar de `per_host` URLs por hostname (anti-spam por dominio).
+    Si `eligible` está definido, solo considera ítems que lo cumplan.
+    """
+    if max_results <= 0:
+        return []
+    if per_host <= 0:
+        base = [dict(r) for r in items[:max_results]]
+        if eligible:
+            base = [r for r in base if eligible(r)]
+        return base[:max_results]
+    seen_urls: set[str] = set()
+    host_counts: Dict[str, int] = {}
+    out: List[Dict[str, Any]] = []
+
+    def try_add_with_limit(r: Dict[str, Any], host_limit: int) -> bool:
+        u = (r.get("url") or "").strip()
+        if not u or u in seen_urls:
+            return False
+        host = _normalized_hostname(u)
+        if host and host_counts.get(host, 0) >= host_limit:
+            return False
+        seen_urls.add(u)
+        if host:
+            host_counts[host] = host_counts.get(host, 0) + 1
+        out.append(dict(r))
+        return True
+
+    for r in items:
+        if len(out) >= max_results:
+            break
+        if eligible is not None and not eligible(r):
+            continue
+        try_add_with_limit(r, per_host)
+
+    relaxed = max(per_host, min(WEB_SEARCH_RELAXED_PER_HOST_CAP, max_results))
+    if len(out) < max_results and relaxed > per_host:
+        for r in items:
+            if len(out) >= max_results:
+                break
+            if eligible is not None and not eligible(r):
+                continue
+            try_add_with_limit(r, relaxed)
+
+    return out
+
+
+def _weak_legal_results(items: List[Dict[str, Any]], query: str, max_results: int) -> bool:
+    if not items:
+        return True
+    strong = sum(
+        1
+        for r in items
+        if _legal_result_score(r.get("title", ""), r.get("url", ""), query) >= 10
+    )
+    need = max(2, min(4, max(2, max_results // 2)))
+    return strong < need
+
+
+def _unique_hostname_count(items: List[Dict[str, Any]]) -> int:
+    hosts: set[str] = set()
+    for r in items:
+        h = _normalized_hostname(r.get("url") or "")
+        if h:
+            hosts.add(h)
+    return len(hosts)
+
+
+def _parse_bing_algo_from_html(html: str, limit: int) -> List[Dict[str, Any]]:
+    """Enlaces orgánicos Bing (bloques b_algo), más cercanos a un SERP real que el RSS."""
+    results: List[Dict[str, Any]] = []
+    for m in re.finditer(
+        r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        html or "",
+        re.IGNORECASE | re.DOTALL,
+    ):
+        href = unescape(m.group(1))
+        title_html = m.group(2)
+        title = re.sub(r"<[^>]+>", "", title_html).strip()
+        title = unescape(re.sub(r"\s+", " ", title))
+        if title and href.startswith("http"):
+            results.append({"title": title, "url": href})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _parse_ddg_html_result_links(html: str, limit: int) -> List[Dict[str, Any]]:
+    """DDG HTML / lite: anclas result__a con redirección uddg."""
+    results: List[Dict[str, Any]] = []
+    for m in re.finditer(
+        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        html or "",
+        re.IGNORECASE | re.DOTALL,
+    ):
+        href = unescape(m.group(1))
+        title_html = m.group(2)
+        title = re.sub(r"<[^>]+>", "", title_html).strip()
+        title = unescape(re.sub(r"\s+", " ", title))
+        if "duckduckgo.com/l/?" in href:
+            try:
+                parsed = urlparse("https:" + href if href.startswith("//") else href)
+                uddg = parse_qs(parsed.query).get("uddg", [""])[0]
+                href = unquote(uddg) if uddg else href
+            except Exception:
+                pass
+        if title and href:
+            host = _normalized_hostname(href)
+            if host.endswith("duckduckgo.com"):
+                continue
+            results.append({"title": title, "url": href})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _parse_startpage_results(html: str, limit: int) -> List[Dict[str, Any]]:
+    """Startpage devuelve SERP HTML con proxies Google/Bing; suele funcionar sin JS."""
+    results: List[Dict[str, Any]] = []
+    pat = re.compile(
+        r'href="(https?://[^"]+)"[^>]*data-testid="gl-title-link"[^>]*>.*?<h2[^>]*>(.*?)</h2>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pat.finditer(html or ""):
+        href = unescape(m.group(1))
+        title_html = m.group(2)
+        title = re.sub(r"<[^>]+>", "", title_html).strip()
+        title = unescape(re.sub(r"\s+", " ", title))
+        if title and href.startswith("http"):
+            results.append({"title": title, "url": href})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _startpage_fetch_html_sync(query: str) -> str:
+    """Descarga el HTML de resultados Startpage (es-AR)."""
+    sp_url = f"https://www.startpage.com/sp/search?language=spanish&query={quote_plus(query)}"
+    sp_headers = dict(DEFAULT_WEB_HEADERS)
+    sp_headers["Referer"] = "https://www.startpage.com/"
+    req = Request(sp_url, headers=sp_headers)
+    with urlopen(req, timeout=14) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -494,7 +830,13 @@ class DesktopService:
             await asyncio.to_thread(lambda: pyautogui.screenshot(path))
             return {"success": True, "saved_to": path}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            # Fallback para entornos donde pyautogui/pyscreeze no está completo.
+            try:
+                from PIL import ImageGrab  # lazy import
+                await asyncio.to_thread(lambda: ImageGrab.grab().save(path))
+                return {"success": True, "saved_to": path, "fallback": "PIL.ImageGrab"}
+            except Exception as e2:
+                return {"success": False, "error": f"{str(e)} | fallback_failed: {str(e2)}"}
 
     async def list_apps(self) -> Dict[str, Any]:
         """Lista todas las aplicaciones registradas y su estado actual."""
@@ -597,118 +939,299 @@ class DesktopService:
         query: str,
         engine: str = "duckduckgo",
         max_results: int = 5,
+        prefer_html_serp: bool = True,
     ) -> Dict[str, Any]:
         """
         Devuelve enlaces de búsqueda (título + URL) para que el agente
         pueda elegir explícitamente uno antes de abrirlo en navegador.
+
+        SERP principal: **Startpage** (HTML estable vía urllib). Los valores ``engine``
+        ``google``, ``duckduckgo``, ``bing`` o ``startpage`` solo se registran como
+        preferencia del llamador; la red real es siempre Startpage primero.
+        Si no hay enlaces, se usa RSS Bing. ``prefer_html_serp`` controla la mezcla HTML
+        Bing extra solo cuando el resultado base vino de ``bing-rss``, y el RSS legal expandido.
         """
         q = (query or "").strip()
         if not q:
             return {"success": False, "error": "query vacía"}
-        max_results = max(1, min(int(max_results or 5), 10))
+        max_results = max(1, min(int(max_results or 5), MAX_WEB_RESULTS))
 
-        engine_norm = (engine or "google").strip().lower()
-        if engine_norm in ("google", "web", "search"):
-            url = f"https://www.google.com/search?q={quote_plus(q)}&num={max_results}"
-        elif engine_norm in ("duckduckgo", "ddg"):
-            url = f"https://duckduckgo.com/html/?q={quote_plus(q)}"
-        else:
+        engine_norm = (engine or "duckduckgo").strip().lower()
+        if engine_norm not in ("google", "web", "search", "duckduckgo", "ddg", "bing", "startpage"):
             return {"success": False, "error": f"engine no soportado: {engine}"}
 
-        def _fetch() -> str:
-            req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urlopen(req, timeout=12) as resp:
-                return resp.read().decode("utf-8", errors="ignore")
-
         try:
-            html = await asyncio.to_thread(_fetch)
+            html = await asyncio.to_thread(_startpage_fetch_html_sync, q)
         except Exception as exc:
-            return {"success": False, "error": f"No se pudo consultar buscador: {exc}"}
+            return {"success": False, "error": f"No se pudo consultar Startpage: {exc}"}
 
-        results: List[Dict[str, Any]] = []
-        if engine_norm in ("google", "web", "search"):
-            # Extrae anchors /url?q=<destino>&...
-            for m in re.finditer(r'href="/url\?q=([^"&]+)[^"]*".*?>(.*?)</a>', html, re.IGNORECASE | re.DOTALL):
-                raw_link = unquote(m.group(1))
-                if raw_link.startswith("/"):
-                    continue
+        html_l = html.lower()
+        block_markers = [
+            "captcha",
+            "unusual traffic",
+            "access denied",
+            "verify you are human",
+            "detected unusual",
+            "support.google.com/websearch",
+        ]
+        block_reason = next((m for m in block_markers if m in html_l), "")
+
+        results: List[Dict[str, Any]] = _parse_startpage_results(html, max_results)
+        used_engine = "startpage"
+
+        if not results:
+            rss_cap = min(50, max(max_results * 4, 28))
+            rss_items = await asyncio.to_thread(_bing_rss_fetch_sync, q, rss_cap)
+            if rss_items:
+                results.extend(rss_items[:max_results])
+                used_engine = "bing-rss"
+        if not results:
+            seen = set()
+            for m in re.finditer(r'<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', html, re.IGNORECASE | re.DOTALL):
+                href = unescape(m.group(1)).strip()
                 title_html = m.group(2)
                 title = re.sub(r"<[^>]+>", "", title_html).strip()
                 title = unescape(re.sub(r"\s+", " ", title))
-                if not title or raw_link.startswith("https://webcache.googleusercontent.com"):
+                href_l = href.lower()
+                if (
+                    not href
+                    or href in seen
+                    or len(title) < 3
+                    or "google.com/search" in href_l
+                    or "support.google.com" in href_l
+                    or "duckduckgo.com" in href_l
+                    or "bing.com/search" in href_l
+                ):
                     continue
-                results.append({"title": title, "url": raw_link})
-                if len(results) >= max_results:
-                    break
-            # Fallback regex (markup alternativo de Google)
-            if not results:
-                for m in re.finditer(r'<a[^>]+href="(https?://[^"]+)"[^>]*>\s*(.*?)\s*</a>', html, re.IGNORECASE | re.DOTALL):
-                    href = unescape(m.group(1))
-                    title_html = m.group(2)
-                    title = re.sub(r"<[^>]+>", "", title_html).strip()
-                    title = unescape(re.sub(r"\s+", " ", title))
-                    if not title or "google." in href and "/search?" in href:
-                        continue
-                    results.append({"title": title, "url": href})
-                    if len(results) >= max_results:
-                        break
-        else:
-            # DDG html result links
-            for m in re.finditer(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html, re.IGNORECASE | re.DOTALL):
-                href = unescape(m.group(1))
-                title_html = m.group(2)
-                title = re.sub(r"<[^>]+>", "", title_html).strip()
-                title = unescape(re.sub(r"\s+", " ", title))
-                # ddg redir format: //duckduckgo.com/l/?uddg=<urlencoded>
-                if "duckduckgo.com/l/?" in href:
-                    try:
-                        parsed = urlparse("https:" + href if href.startswith("//") else href)
-                        uddg = parse_qs(parsed.query).get("uddg", [""])[0]
-                        href = unquote(uddg) if uddg else href
-                    except Exception:
-                        pass
-                if title and href:
-                    results.append({"title": title, "url": href})
+                seen.add(href)
+                results.append({"title": title, "url": href})
                 if len(results) >= max_results:
                     break
 
-        # Fallback automático: si Google devolvió 0, reintentar con DuckDuckGo
-        used_engine = engine_norm
-        if not results and engine_norm in ("google", "web", "search"):
-            ddg_url = f"https://duckduckgo.com/html/?q={quote_plus(q)}"
+        legal = _legal_search_intent(q)
+        # Solo intentar HTML Bing cuando el pool ya es RSS (Startpage ya cubrió el SERP principal).
+        if prefer_html_serp and results and str(used_engine).startswith("bing-rss"):
+            bing_blend_url = f"https://www.bing.com/search?q={quote_plus(q)}&count={max_results}"
             try:
-                req = Request(ddg_url, headers={"User-Agent": "Mozilla/5.0"})
-                ddg_html = await asyncio.to_thread(
-                    lambda: urlopen(req, timeout=12).read().decode("utf-8", errors="ignore")
+                req_bb = Request(bing_blend_url, headers=DEFAULT_WEB_HEADERS)
+                bing_blend_html = await asyncio.to_thread(
+                    lambda: urlopen(req_bb, timeout=12).read().decode("utf-8", errors="ignore")
                 )
             except Exception:
-                ddg_html = ""
-            if ddg_html:
-                for m in re.finditer(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', ddg_html, re.IGNORECASE | re.DOTALL):
-                    href = unescape(m.group(1))
-                    title_html = m.group(2)
-                    title = re.sub(r"<[^>]+>", "", title_html).strip()
-                    title = unescape(re.sub(r"\s+", " ", title))
-                    if "duckduckgo.com/l/?" in href:
-                        try:
-                            parsed = urlparse("https:" + href if href.startswith("//") else href)
-                            uddg = parse_qs(parsed.query).get("uddg", [""])[0]
-                            href = unquote(uddg) if uddg else href
-                        except Exception:
-                            pass
-                    if title and href:
-                        results.append({"title": title, "url": href})
-                    if len(results) >= max_results:
+                bing_blend_html = ""
+            extra_bi = _parse_bing_algo_from_html(
+                bing_blend_html,
+                max(max_results * 4, 24),
+            )
+            if extra_bi:
+                merged_bi = _dedupe_web_results(extra_bi + [dict(r) for r in results])
+                pool_keep = max(
+                    max_results * WEB_SEARCH_DIVERSIFY_POOL_MULT,
+                    WEB_SEARCH_DIVERSIFY_POOL_MIN,
+                )
+                results = merged_bi[: min(len(merged_bi), pool_keep)]
+                used_engine = f"{used_engine}+bing-html"
+
+        rss_cap = min(50, max(max_results * 4, 28))
+        if legal:
+            junk_all = bool(results) and all(
+                _is_junk_legal_result(r.get("title", ""), r.get("url", "")) for r in results
+            )
+            weak = _weak_legal_results(results, q, max_results) if results else True
+            uniq = _unique_hostname_count(results) if results else 0
+            if prefer_html_serp:
+                use_expanded_rss = (
+                    not results
+                    or junk_all
+                    or len(results) < max(4, max(1, max_results // 3))
+                    or (weak and uniq <= 1)
+                )
+            else:
+                use_expanded_rss = not results or len(results) < max_results or weak or junk_all
+
+            if use_expanded_rss:
+                merged_list: List[Dict[str, Any]] = [dict(r) for r in results]
+                for vq in _expanded_search_queries(q):
+                    extra = await asyncio.to_thread(_bing_rss_fetch_sync, vq, rss_cap)
+                    merged_list.extend(extra)
+                merged_list = _dedupe_web_results(merged_list)
+                merged_list.sort(
+                    key=lambda r: _legal_result_score(r.get("title", ""), r.get("url", ""), q),
+                    reverse=True,
+                )
+                kept = [
+                    r
+                    for r in merged_list
+                    if _legal_result_score(r.get("title", ""), r.get("url", ""), q) > -80
+                ]
+                pick = kept if kept else merged_list
+                if pick:
+                    pool_n = min(
+                        len(pick),
+                        max(max_results * WEB_SEARCH_DIVERSIFY_POOL_MULT, WEB_SEARCH_DIVERSIFY_POOL_MIN),
+                    )
+                    results = pick[:pool_n]
+                    used_engine = "bing-rss-multi"
+            elif len(results) < max_results:
+                extra_top = await asyncio.to_thread(_bing_rss_fetch_sync, q, rss_cap)
+                merged_top = _dedupe_web_results([dict(r) for r in results] + extra_top)
+                merged_top.sort(
+                    key=lambda r: _legal_result_score(r.get("title", ""), r.get("url", ""), q),
+                    reverse=True,
+                )
+                kept_top = [
+                    r
+                    for r in merged_top
+                    if _legal_result_score(r.get("title", ""), r.get("url", ""), q) > -80
+                ]
+                pick_top = kept_top if kept_top else merged_top
+                pool_nt = min(
+                    len(pick_top),
+                    max(max_results * WEB_SEARCH_DIVERSIFY_POOL_MULT, WEB_SEARCH_DIVERSIFY_POOL_MIN),
+                )
+                results = pick_top[:pool_nt]
+                used_engine = f"{used_engine}+rss-topup"
+        elif results and len(results) < max_results:
+            extra = await asyncio.to_thread(_bing_rss_fetch_sync, q, rss_cap)
+            merged_fill = _dedupe_web_results([dict(r) for r in results] + extra)
+            if len(merged_fill) > len(results):
+                results = merged_fill[:max_results]
+                used_engine = f"{used_engine}+rss"
+
+        if results and "linkedin" in q.lower():
+            results = sorted(
+                results,
+                key=lambda r: (
+                    "linkedin.com/in/" not in (r.get("url", "").lower()),
+                    "linkedin.com" not in (r.get("url", "").lower()),
+                ),
+            )[:max_results]
+        if results:
+            q_low = q.lower()
+            require_linkedin = "linkedin" in q_low
+            if _legal_search_intent(q) and not require_linkedin:
+                ranked = sorted(
+                    results,
+                    key=lambda r: _legal_result_score(r.get("title", ""), r.get("url", ""), q),
+                    reverse=True,
+                )
+                kept = [
+                    r
+                    for r in ranked
+                    if _legal_result_score(r.get("title", ""), r.get("url", ""), q) > -80
+                ]
+                pool = kept if kept else ranked
+
+                def _legal_eligible(row: Dict[str, Any]) -> bool:
+                    t, u = row.get("title", ""), row.get("url", "")
+                    if _is_junk_legal_result(t, u):
+                        return False
+                    s = _legal_result_score(t, u, q)
+                    if s < 0:
+                        return False
+                    host = _normalized_hostname(u)
+                    local_ar = host.endswith((".com.ar", ".gob.ar", ".org.ar", ".net.ar"))
+                    need = LEGAL_DIVERSIFY_LOCAL_AR_MIN_SCORE if local_ar else LEGAL_DIVERSIFY_FILL_MIN_SCORE
+                    return s >= need
+
+                results = _diversify_web_results(
+                    pool,
+                    max_results,
+                    MAX_RESULTS_PER_HOST_WEB,
+                    eligible=_legal_eligible,
+                )
+            else:
+                stopwords = {"de", "la", "el", "en", "y", "con", "para", "por", "argentina", "perfil", "perfiles"}
+                terms = [t for t in re.split(r"\W+", q_low) if len(t) >= 3 and t not in stopwords]
+                filtered = []
+                for r in results:
+                    hay = f"{r.get('title', '')} {r.get('url', '')}".lower()
+                    if require_linkedin and "linkedin.com" not in hay:
+                        continue
+                    hits = sum(1 for t in terms if t in hay)
+                    if terms and hits == 0:
+                        continue
+                    filtered.append(r)
+                    if len(filtered) >= max_results * WEB_SEARCH_DIVERSIFY_POOL_MULT:
                         break
-                if results:
-                    used_engine = "duckduckgo"
+                results = _diversify_web_results(
+                    filtered,
+                    max_results,
+                    MAX_RESULTS_PER_HOST_WEB,
+                )
+
+        warnings: List[str] = []
+        if block_reason and results:
+            warnings.append(block_reason)
+
+        indexed: List[Dict[str, Any]] = []
+        for i, r in enumerate(results):
+            row = dict(r)
+            row["index"] = i + 1
+            indexed.append(row)
 
         return {
-            "success": bool(results),
+            "success": bool(indexed),
             "engine": used_engine,
             "query": q,
-            "count": len(results),
-            "results": results,
+            "requested_max": max_results,
+            "count": len(indexed),
+            "results": indexed,
+            "blocked_or_filtered": bool(block_reason) and not bool(indexed),
+            "block_reason": "" if indexed else block_reason,
+            "warnings": warnings,
+        }
+
+    async def web_open_url(
+        self,
+        url: str,
+        browser: str = "chrome",
+        new_tab: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Abre una URL concreta en el navegador controlado por escritorio.
+        Preferible cuando ya tenés la URL devuelta por web_search_links (no repite la búsqueda).
+        """
+        u = (url or "").strip()
+        if not u:
+            return {"success": False, "error": "url vacía"}
+        if not u.startswith(("http://", "https://")):
+            return {"success": False, "error": "La URL debe empezar con http:// o https://"}
+
+        session = await self._resolve_session(browser, 0)
+        if not session:
+            opened = await self.open_app(browser, u)
+            if not opened.get("success"):
+                return {"success": False, "error": opened.get("error", "No se pudo abrir navegador")}
+            await asyncio.sleep(0.8)
+            title = await asyncio.to_thread(_get_foreground_window_title)
+            return {
+                "success": True,
+                "url": u,
+                "browser": browser,
+                "new_tab": False,
+                "foreground_title": title,
+            }
+
+        fr = await self.focus(browser, 0)
+        if not fr.get("success"):
+            return {"success": False, "error": fr.get("error", "No se pudo enfocar navegador")}
+        if new_tab:
+            await asyncio.to_thread(lambda: pyautogui.hotkey("ctrl", "t"))
+            await asyncio.sleep(0.15)
+        await asyncio.to_thread(lambda: pyautogui.hotkey("ctrl", "l"))
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(lambda: pyautogui.write(u, interval=0.01))
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(lambda: pyautogui.press("enter"))
+        await asyncio.sleep(1.0)
+        title = await asyncio.to_thread(_get_foreground_window_title)
+        return {
+            "success": True,
+            "url": u,
+            "browser": browser,
+            "new_tab": bool(new_tab),
+            "foreground_title": title,
         }
 
     async def web_open_result(
@@ -721,6 +1244,7 @@ class DesktopService:
     ) -> Dict[str, Any]:
         """
         Busca enlaces y abre el seleccionado por índice (1-based).
+        Si ya tenés la lista de web_search_links, preferí web_open_url(url=...) para no repetir la búsqueda.
         """
         links = await self.web_search_links(query=query, engine=engine, max_results=max(index, 5))
         if not links.get("success"):

@@ -13,12 +13,32 @@ def register_all_tools():
     # File Tools
     ft = FileManagementTools()
     tools_map = {
-        "upload_document": (ft.upload_document, "Uploads a file from the local filesystem to cloud storage. Use paths relative to the project root.", "user"),
-        "list_files_in_folder": (ft.list_files_in_folder, "Lists files in a specific cloud storage folder. Includes metadata such as 'ingestion_status' (processing, completed, failed).", "all"),
-        "delete_document": (ft.delete_document, "Deletes a file from cloud storage.", "system"),
-        "download_document": (ft.download_document, "Downloads a file from cloud storage to a local directory.", "user"),
-        "request_local_file": (ft.request_local_file, "Requests a file from the user's local machine using a search pattern. The client will find the best match and upload it.", "all"),
-        "create_document": (ft.create_document, "Creates a new document in cloud storage with provided content.", "user"),
+        "upload_document": (
+            ft.upload_document,
+            "Disco local → nube: sube un archivo del PC del usuario al almacenamiento (ruta local relativa al proyecto o absoluta según política). No abre navegador.",
+            "user",
+        ),
+        "list_files_in_folder": (
+            ft.list_files_in_folder,
+            "Lista archivos en una carpeta de la nube (metadata, ingestion_status, etc.).",
+            "all",
+        ),
+        "delete_document": (ft.delete_document, "Elimina un archivo del almacenamiento en la nube.", "system"),
+        "download_document": (
+            ft.download_document,
+            "Nube → disco local: descarga un archivo que YA está en la nube (mismo nombre que create_document, ej. prospectos-test.txt) a local_destination_dir. Requiere session_id. NO uses Chrome+Ctrl+S ni desktop_run_sequence para esto: es frágil y no es la API de archivos.",
+            "user",
+        ),
+        "request_local_file": (
+            ft.request_local_file,
+            "Pide al cliente que busque un archivo en la máquina del usuario por patrón y lo suba a la nube.",
+            "all",
+        ),
+        "create_document": (
+            ft.create_document,
+            "Crea un documento de TEXTO en la nube (content + remote_path, ej. prospectos-test.txt). Devuelve URL pública. No guarda automáticamente en el disco local: si el usuario quiere el archivo en su PC, llamá download_document después con el mismo remote_path.",
+            "user",
+        ),
     }
     for name, (func, desc, access) in tools_map.items():
         tb.register(Tool(name=name, func=func, description=desc, access=access, requires_permission="can_write"))
@@ -134,8 +154,15 @@ def register_all_tools():
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Consulta de búsqueda"},
-            "engine": {"type": "string", "description": "Buscador: google o duckduckgo"},
-            "max_results": {"type": "integer", "description": "Máximo de enlaces a devolver (1-10)"}
+            "engine": {
+                "type": "string",
+                "description": "google | duckduckgo | bing | startpage: alias; el SERP real es Startpage HTML, luego RSS Bing si hace falta.",
+            },
+            "max_results": {"type": "integer", "description": "Máximo de enlaces a devolver (1-20)"},
+            "prefer_html_serp": {
+                "type": "boolean",
+                "description": "Default true: prioriza SERP HTML (mezcla Bing cuando hace falta) y deja el RSS multi-query solo como último recurso. false = comportamiento anterior más agresivo con RSS.",
+            },
         },
         "required": ["query"]
     }
@@ -144,16 +171,26 @@ def register_all_tools():
         "properties": {
             "query": {"type": "string", "description": "Consulta de búsqueda"},
             "index": {"type": "integer", "description": "Índice 1-based del resultado a abrir"},
-            "engine": {"type": "string", "description": "Buscador: google o duckduckgo"},
+            "engine": {"type": "string", "description": "Buscador: google, duckduckgo o bing"},
             "browser": {"type": "string", "description": "Navegador a usar (default chrome)"},
             "new_tab": {"type": "boolean", "description": "Abrir en pestaña nueva si navegador está abierto"}
         },
         "required": ["query"]
     }
+
+    desktop_web_open_url_schema = {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "URL completa https://... devuelta por desktop_web_search_links"},
+            "browser": {"type": "string", "description": "Navegador (default chrome)"},
+            "new_tab": {"type": "boolean", "description": "Abrir en nueva pestaña si el navegador ya está abierto"}
+        },
+        "required": ["url"]
+    }
     
     desktop_tools = {
         "desktop_open": (dt.desktop_open, "Abre una aplicación de escritorio y la MANTIENE ABIERTA persistentemente. Soporta: notepad, chrome, edge, explorer, cmd, powershell, paint, calc, wordpad. La app sigue viva entre turnos de conversación.", "all", None),
-        "desktop_run_sequence": (dt.desktop_run_sequence, "Ejecuta una SECUENCIA completa de acciones de escritorio (open+type+hotkey+save_as+wait+screenshot+close+assert_foreground_contains). Las apps quedan ABIERTAS al final a menos que se indique close. USAR SIEMPRE para tareas multi-paso en lugar de llamadas separadas.", "all", desktop_run_sequence_schema),
+        "desktop_run_sequence": (dt.desktop_run_sequence, "Automatización de UI (open, type, hotkey, save_as con path COMPLETO, wait, etc.). Para bajar un archivo que create_document ya subió a la nube usá download_document, NO Chrome+Ctrl+S. save_as solo cuando haya que escribir bytes/UI en una ruta local explícita.", "all", desktop_run_sequence_schema),
         "desktop_type": (dt.desktop_type, "Escribe texto en una app de escritorio abierta. Usa el registro persistente para encontrar la ventana correcta.", "all", None),
         "desktop_hotkey": (dt.desktop_hotkey, "Presiona una combinación de teclas en una app (ej: ctrl+s para guardar, ctrl+z para deshacer).", "all", desktop_hotkey_schema),
         "desktop_list_apps": (dt.desktop_list_apps, "Lista todas las apps de escritorio abiertas y registradas, con su PID, título y estado vivo/cerrado. USAR antes de interactuar con apps para saber qué está disponible.", "all", None),
@@ -161,8 +198,9 @@ def register_all_tools():
         "desktop_close": (dt.desktop_close, "Cierra una aplicación registrada por su nombre.", "all", None),
         "desktop_find_program": (dt.desktop_find_program, "Busca un programa en el sistema Windows (registro, PATH, Program Files). Retorna si existe y su ruta completa. USAR antes de intentar abrir un programa desconocido.", "all", None),
         "desktop_web_search": (dt.desktop_web_search, "Navegación web dinámica: construye URLs correctas para google/youtube/instagram/facebook y navega de forma robusta. Si el navegador no está abierto lo abre; si ya está abierto lo reutiliza. Opcionalmente abre nueva pestaña.", "all", desktop_web_search_schema),
-        "desktop_web_search_links": (dt.desktop_web_search_links, "Obtiene resultados de buscador (título + URL) para poder elegir enlace correcto antes de abrirlo.", "all", desktop_web_search_links_schema),
-        "desktop_web_open_result": (dt.desktop_web_open_result, "Busca resultados y abre el enlace elegido por índice (1-based), reusando navegador abierto o abriendo uno nuevo.", "all", desktop_web_open_result_schema),
+        "desktop_web_search_links": (dt.desktop_web_search_links, "Lista resultados (título + URL). Hasta 20. SERP principal: Startpage (google/ddg/bing son alias). Si Startpage no devuelve enlaces, RSS Bing. prefer_html_serp=false amplía RSS legal. Siguiente paso: desktop_web_open_url.", "all", desktop_web_search_links_schema),
+        "desktop_web_open_result": (dt.desktop_web_open_result, "Vuelve a buscar y abre un resultado por índice. Si ya tenés la lista, usá desktop_web_open_url para no repetir la búsqueda.", "all", desktop_web_open_result_schema),
+        "desktop_web_open_url": (dt.desktop_web_open_url, "Abre una URL concreta en Chrome/control de escritorio (sin repetir búsqueda). Ideal después de desktop_web_search_links.", "all", desktop_web_open_url_schema),
     }
     for name, (func, desc, access, schema) in desktop_tools.items():
         tb.register(Tool(name=name, func=func, description=desc, access=access, input_schema=schema))

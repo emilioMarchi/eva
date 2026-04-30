@@ -135,7 +135,11 @@ class DesktopTools:
         )
 
     async def desktop_web_search_links(
-        self, query: str, engine: str = "google", max_results: int = 5
+        self,
+        query: str,
+        engine: str = "google",
+        max_results: int = 5,
+        prefer_html_serp: bool = True,
     ) -> Dict[str, Any]:
         """
         Lista enlaces de resultados (título + URL) para que el agente
@@ -145,6 +149,7 @@ class DesktopTools:
             query=query,
             engine=engine,
             max_results=max_results,
+            prefer_html_serp=prefer_html_serp,
         )
 
     async def desktop_web_open_result(
@@ -165,3 +170,15 @@ class DesktopTools:
             browser=browser,
             new_tab=new_tab,
         )
+
+    async def desktop_web_open_url(
+        self,
+        url: str,
+        browser: str = "chrome",
+        new_tab: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Abre una URL ya conocida (ej. devuelta por desktop_web_search_links).
+        No vuelve a ejecutar la búsqueda.
+        """
+        return await self._svc.web_open_url(url=url, browser=browser, new_tab=new_tab)

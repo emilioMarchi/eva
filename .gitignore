@@ -54,3 +54,9 @@ coverage/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# ----------------------------
+# Eva runtime data (perfil navegador huérfano, cookies exportadas, etc.)
+# ----------------------------
+data/browser_profile/
+data/saved_cookies.json

@@ -160,7 +160,10 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         f"  - TOOL_DISCOVERY: Si necesitas ver todas las capacidades usa 'list_available_tools'.\n"
         f"  - TOOL_USAGE: Si dudas de parámetros o forma de uso de una tool, usa 'describe_tool' antes de ejecutarla.\n"
         f"  - MCP: Los servidores MCP listados arriba son capacidades activas y reales.\n"
-        f"  - DESKTOP: Prioriza herramientas desktop_* persistentes para automatización de escritorio.\n"
+        f"  - DESKTOP: Usa desktop_* para flujos persistentes que Eva abre/controla. "
+        f"Si el usuario pide interactuar con ventanas YA ABIERTAS del sistema, prioriza get_open_windows/focus_window.\n"
+        f"  - ARCHIVOS_NUBE: create_document sube texto a la nube; download_document lo trae al disco local (session_id + carpeta destino). "
+        f"No simules 'Guardar como' del navegador para archivos creados con create_document.\n"
     )
     
     if is_synthesis:
@@ -186,31 +189,44 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
     # Siempre incluir tools core (sin source filter - son las nativas críticas)
     core_tools = [
         "search_knowledge", "retrieve_relational_memory", "query_cognitive_context",
+        "create_document", "download_document", "list_files_in_folder", "upload_document",
         "desktop_list_apps", "desktop_open", "desktop_run_sequence", "desktop_find_program",
-        "desktop_web_search", "desktop_web_search_links", "desktop_web_open_result",
-        "list_available_tools", "describe_tool"
+        "desktop_web_search", "desktop_web_search_links", "desktop_web_open_result", "desktop_web_open_url",
+        "browser_search_links", "browser_choose_result", "browser_open_url",
+        "get_open_windows", "focus_window", "open_application",
+        "list_available_tools", "describe_tool",
     ]
     
     # Filtrar tools por keywords en el mensaje del usuario
     relevant_keywords = {
-        "chrome": ["desktop_", "fetch_url"],
-        "navegador": ["desktop_", "fetch_url"],
+        "chrome": ["desktop_", "fetch_url", "focus_window", "get_open_windows", "open_application"],
+        "navegador": ["desktop_", "fetch_url", "focus_window", "get_open_windows", "open_application"],
         "youtube": ["desktop_", "fetch_url"],
         "instagram": ["desktop_", "fetch_url"],
         "ig": ["desktop_", "fetch_url"],
         "facebook": ["desktop_", "fetch_url"],
         "fb": ["desktop_", "fetch_url"],
-        "browser": ["browser_", "desktop_", "fetch_url"],
+        "browser": ["browser_", "desktop_", "fetch_url", "focus_window", "get_open_windows"],
+        "ventana": ["focus_window", "get_open_windows", "desktop_"],
+        "enfoca": ["focus_window", "get_open_windows"],
+        "enfocar": ["focus_window", "get_open_windows"],
+        "foco": ["focus_window", "get_open_windows"],
+        "pestaña": ["focus_window", "get_open_windows", "browser_"],
+        "pestana": ["focus_window", "get_open_windows", "browser_"],
         "enlace": ["browser_", "desktop_", "fetch_url"],
         "link": ["browser_", "desktop_", "fetch_url"],
         "resultado": ["browser_", "desktop_", "fetch_url"],
         "google": ["browser_", "desktop_", "fetch_url"],
         "perfil": ["desktop_", "fetch_url"],
         "video": ["desktop_", "fetch_url"],
-        "archivo": ["write_file", "read_file", "create_document", "desktop_"],
-        "documento": ["write_file", "read_file", "create_document", "upload_document"],
+        "archivo": ["write_file", "read_file", "create_document", "download_document", "upload_document", "desktop_"],
+        "documento": ["write_file", "read_file", "create_document", "download_document", "upload_document"],
+        "descarg": ["download_document", "list_files_in_folder"],
+        "bajar": ["download_document", "list_files_in_folder"],
+        "nube": ["create_document", "download_document", "list_files_in_folder", "upload_document"],
+        "prospecto": ["create_document", "download_document", "fetch_url"],
         "busca": ["search_files", "search_knowledge", "fetch_url"],
-        "abre": ["desktop_", "open_application"],
+        "abre": ["desktop_", "open_application", "get_open_windows"],
         "nota": ["desktop_", "write_file", "create_document"],
         "guarda": ["write_file", "create_document", "desktop_"],
     }

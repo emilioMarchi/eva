@@ -94,43 +94,52 @@ class EvaSystemKernel:
 
         permissions = user_permissions or []
         call_args = dict(args or {})
+        requested_service = service_name
+        resolved_service = service_name
+        
+        # Compatibilidad: aceptar formato "server.tool" para tools MCP.
+        # Internamente el registry guarda solo el nombre corto (tool).
+        if resolved_service not in self.service_registry and "." in resolved_service:
+            _, short_name = resolved_service.split(".", 1)
+            if short_name in self.service_registry:
+                resolved_service = short_name
         
         # 1. Service Existence Check
-        if service_name not in self.service_registry:
+        if resolved_service not in self.service_registry:
             return {
                 "success": False,
                 "status": "NOT_FOUND",
-                "service": service_name,
-                "error": f"Service '{service_name}' not found in System Kernel registry.",
+                "service": requested_service,
+                "error": f"Service '{requested_service}' not found in System Kernel registry.",
                 "timestamp": datetime.now().isoformat(),
                 "session_id": session_id,
             }
         
         # 2. SECURITY GATE: Role-Based Access Control (RBAC)
-        if service_name in self.CRITICAL_SERVICES and user_role != "ADMIN":
-            logger.warning(f"🚨 [SECURITY] Blocked critical service {service_name} for non-ADMIN user {user_role}")
+        if resolved_service in self.CRITICAL_SERVICES and user_role != "ADMIN":
+            logger.warning(f"🚨 [SECURITY] Blocked critical service {resolved_service} for non-ADMIN user {user_role}")
             return {
                 "success": False,
                 "status": "SECURITY_ERROR",
-                "service": service_name,
-                "error": f"Security Error: Service '{service_name}' requires ADMIN privileges.",
+                "service": requested_service,
+                "error": f"Security Error: Service '{resolved_service}' requires ADMIN privileges.",
                 "timestamp": datetime.now().isoformat(),
                 "session_id": session_id,
             }
             
-        if service_name in self.OPERATIONAL_SERVICES and user_role != "ADMIN" and "can_write" not in permissions:
-            logger.warning(f"🚨 [SECURITY] Blocked operational service {service_name} for user without 'can_write' permission")
+        if resolved_service in self.OPERATIONAL_SERVICES and user_role != "ADMIN" and "can_write" not in permissions:
+            logger.warning(f"🚨 [SECURITY] Blocked operational service {resolved_service} for user without 'can_write' permission")
             return {
                 "success": False,
                 "status": "SECURITY_ERROR",
-                "service": service_name,
-                "error": f"Security Error: Service '{service_name}' requires 'can_write' permission.",
+                "service": requested_service,
+                "error": f"Security Error: Service '{resolved_service}' requires 'can_write' permission.",
                 "timestamp": datetime.now().isoformat(),
                 "session_id": session_id,
             }
 
         try:
-            tool = self.service_registry[service_name]
+            tool = self.service_registry[resolved_service]
 
             # Inspect the underlying function's signature, not the Tool.execute wrapper
             try:
@@ -156,27 +165,27 @@ class EvaSystemKernel:
                 pid = result.get("pid")
             success = result_status in ("SUCCESS", "DELEGATED")
             
-            # Normalize data to YAML if it's a complex structure to save tokens in logs
+            # Mantener JSON estructurado para herramientas.
+            # Convertir a YAML aquí rompe pedidos de "JSON crudo" y dificulta el chaining.
             report_data = result
-            if isinstance(result, (dict, list)):
-                report_data = self._dict_to_yaml(result)
 
             # Return a SystemReport object
             return {
                 "success": success,
                 "status": result_status,
-                "service": service_name,
+                "service": requested_service,
+                "resolved_service": resolved_service,
                 "data": report_data,
                 "pid": pid,
                 "timestamp": datetime.now().isoformat(),
                 "session_id": session_id
             }
         except Exception as e:
-            logger.error(f"🚨 [SYS_ERROR] Service {service_name} failed: {e}")
+            logger.error(f"🚨 [SYS_ERROR] Service {resolved_service} failed: {e}")
             return {
                 "success": False,
                 "status": "FAILED",
-                "service": service_name,
+                "service": requested_service,
                 "error": str(e),
                 "timestamp": datetime.now().isoformat(),
                 "session_id": session_id
